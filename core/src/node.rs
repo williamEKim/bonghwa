@@ -207,6 +207,10 @@ pub struct NodeStats {
     pub ack_of_ack: u64,
     /// SOS beacons older than the stored one, or of a cancelled incident.
     pub superseded: u64,
+    /// Frames that passed every check and entered the dedup cache.
+    pub accepted: u64,
+    /// Relays scheduled (first relays and TTL upgrades).
+    pub relays_scheduled: u64,
     /// Relay transmissions performed (each may go to several links).
     pub relayed: u64,
     /// Relays cancelled by duplicate suppression.
@@ -303,6 +307,26 @@ fn with_ttl(bytes: &[u8], ttl: u8) -> Arc<[u8]> {
         *b = ttl;
     }
     Arc::from(v)
+}
+
+/// Time of the `index`-th scheduled send (`started + offsets[index]`), or
+/// `None` when the offsets are used up. If that time has already passed
+/// (the node was suspended or time jumped), the send is placed one gap
+/// (`offsets[index] - offsets[index - 1]`) after `now` instead, so repeats
+/// keep their spacing and never come out in a burst, and `poll_timeout`
+/// never reports a deadline in the past.
+fn next_offset(offsets: &[u64], index: usize, started: Instant, now: Instant) -> Option<Instant> {
+    let off = *offsets.get(index)?;
+    let at = started.saturating_add_millis(off);
+    if at > now {
+        return Some(at);
+    }
+    let prev = index
+        .checked_sub(1)
+        .and_then(|i| offsets.get(i))
+        .copied()
+        .unwrap_or(0);
+    Some(now.saturating_add_millis(off.saturating_sub(prev).max(1)))
 }
 
 fn bump(c: &mut u64) {
@@ -736,7 +760,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             source_slot: Some(slot),
         };
         match self.dedup.insert(now.mono, key, part, entry) {
-            Ok(()) => {}
+            Ok(()) => bump(&mut self.stats.accepted),
             Err(InsertError::Quota) => {
                 bump(&mut self.stats.quota_rejected);
                 return;
@@ -1050,6 +1074,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         prio: Priority,
         upgrade: bool,
     ) {
+        bump(&mut self.stats.relays_scheduled);
         let (lo, hi) = if prio == Priority::Critical {
             self.config.jitter_critical_ms
         } else {
@@ -1364,10 +1389,10 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             inc.beacons_sent += 1;
             inc.last_beacon = now.mono;
             inc.last_frame = own.frame;
-            inc.next_beacon = Some(match offsets.get(inc.beacons_sent) {
-                Some(off) => inc.started.saturating_add_millis(*off),
-                None => now.mono.saturating_add_millis(interval),
-            });
+            inc.next_beacon = Some(
+                next_offset(&offsets, inc.beacons_sent, inc.started, now.mono)
+                    .unwrap_or_else(|| now.mono.saturating_add_millis(interval)),
+            );
         }
         Ok(())
     }
@@ -1410,9 +1435,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         let mut close = false;
         if let Some(c) = self.incident.as_mut().and_then(|i| i.cancel.as_mut()) {
             c.sent += 1;
-            c.next = offsets
-                .get(c.sent)
-                .map(|off| c.started.saturating_add_millis(*off));
+            c.next = next_offset(&offsets, c.sent, c.started, now.mono);
             close = c.next.is_none();
         }
         if close {

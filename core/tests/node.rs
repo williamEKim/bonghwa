@@ -672,3 +672,34 @@ fn kid(s: &InsecureTestSigner) -> KeyId {
     use bonghwa_core::Signer;
     KeyId::from_public_key(&s.public_key())
 }
+
+#[test]
+fn time_jump_does_not_burst_beacons_or_cancels() {
+    // The node is suspended (or the platform stops calling it) for 50 min
+    // right after starting an SOS. On resume it must send one beacon, keep
+    // the schedule spacing, and never report a deadline in the past.
+    let mut node = make(33)(0, now_at(0));
+    node.link_up(now_at(0), LinkId(1), WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    node.send_sos(now_at(0), sos_req()).unwrap();
+    let resume = 50 * 60 * 1000;
+    node.handle_timeout(now_at(resume));
+    let next = node.poll_timeout().unwrap().as_millis();
+    assert!(next > resume);
+    // Offsets [0, 30 s, 60 s]: the overdue 30 s beacon is sent now, the
+    // 60 s one is placed 30 s (its gap) later.
+    assert_eq!(next, resume + 30_000);
+
+    node.cancel_sos(now_at(resume + 1_000), CancelReason::RESOLVED)
+        .unwrap();
+    let later = resume + 40 * 60 * 1000;
+    node.handle_timeout(now_at(later));
+    let next = node.poll_timeout().unwrap().as_millis();
+    assert!(next > later);
+    // Cancel offsets [0, 30 s, 90 s]: the overdue 30 s repeat goes now, the
+    // 90 s one 60 s later; the incident is still open until it is sent.
+    assert_eq!(next, later + 60_000);
+    assert!(node.active_incident().is_some());
+    node.handle_timeout(now_at(later + 60_000));
+    assert!(node.active_incident().is_none());
+}
