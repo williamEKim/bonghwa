@@ -6,10 +6,16 @@
 # cfg(any(test, feature = "sim")). The check looks at compiled code, not at
 # names: rustc records the names of cfg-stripped items in rlib metadata (for
 # "item is gated behind feature" diagnostics), so a plain name search on the
-# rlib also matches builds that do not contain the code. Two independent
+# rlib also matches builds that do not contain the code. Three independent
 # signals are used:
 #   1. defined symbols (nm) whose path contains the test type names;
-#   2. the fixed test secret string, which only appears in compiled code.
+#   2. the fixed test secret string, which only appears in compiled code;
+#   3. the resolved features of every shipping crate (normal and build
+#      edges, no dev edges) must not enable bonghwa-core/sim.
+#
+# Phase 3 TODO: also check the cdylib/staticlib produced for the UniFFI
+# bindings (docs/PHASE1_DESIGN.md section 2), and add the bindings crate to
+# SHIP_CRATES.
 #
 # Usage:
 #   check-release-artifacts.sh                      check the release builds
@@ -25,6 +31,8 @@ cd "$(dirname "$0")/.."
 FORBIDDEN_SYMBOL='InsecureTest(Verifier|Signer)'
 SECRET_MARKER='bonghwa insecure test tag, public on purpose'
 RLIB=target/release/libbonghwa_core.rlib
+# Crates whose build output is shipped to apps.
+SHIP_CRATES=(bonghwa-core)
 
 extra=""
 case "${1:-}" in
@@ -34,11 +42,19 @@ case "${1:-}" in
         ;;
     --self-test)
         echo "self-test: running the check on a build that includes the test verifier"
-        if "$0" --extra-features sim; then
+        out=$("$0" --extra-features sim 2>&1) && status=0 || status=$?
+        printf '%s\n' "$out"
+        if [ "$status" -eq 0 ]; then
             echo "FAIL: self-test: the check passed a build containing the test verifier; it is ineffective" >&2
             exit 1
         fi
-        echo "ok: self-test: the check rejected a build containing the test verifier"
+        for signal in symbols secret features; do
+            if ! grep -q "signal=$signal" <<<"$out"; then
+                echo "FAIL: self-test: signal '$signal' did not fire on the sim build" >&2
+                exit 1
+            fi
+        done
+        echo "ok: self-test: all three signals rejected a build containing the test verifier"
         exit 0
         ;;
     *)
@@ -48,6 +64,24 @@ case "${1:-}" in
 esac
 
 command -v nm >/dev/null || { echo "FAIL: nm (binutils) is required" >&2; exit 1; }
+
+# Returns 1 (and prints the reason) if a shipping crate resolves sim.
+check_features() {
+    local label=$1 features=$2 crate tree
+    for crate in "${SHIP_CRATES[@]}"; do
+        tree=$(cargo tree --locked -p "$crate" -e normal,build,features --prefix none \
+            --format '{p} [{f}]' ${features:+--features "$features"})
+        if ! grep -q '^bonghwa-core v' <<<"$tree"; then
+            echo "FAIL: $label: cargo tree for $crate does not list bonghwa-core; cannot check" >&2
+            exit 1
+        fi
+        if grep -E '^bonghwa-core v' <<<"$tree" | grep -q -E '[[,]sim[],]'; then
+            echo "FAIL: $label: $crate resolves bonghwa-core with feature sim (signal=features)" >&2
+            return 1
+        fi
+    done
+    echo "ok: $label: no shipping crate resolves bonghwa-core/sim"
+}
 
 check() {
     local label=$1 features=$2
@@ -70,17 +104,20 @@ check() {
     fi
     local bad=0
     if grep -q -E "$FORBIDDEN_SYMBOL" <<<"$symbols"; then
-        echo "FAIL: $label release build defines symbols matching $FORBIDDEN_SYMBOL" >&2
+        echo "FAIL: $label release build defines symbols matching $FORBIDDEN_SYMBOL (signal=symbols)" >&2
         bad=1
     fi
     if grep -a -q -F "$SECRET_MARKER" "$RLIB"; then
-        echo "FAIL: $label release build contains the insecure test secret" >&2
+        echo "FAIL: $label release build contains the insecure test secret (signal=secret)" >&2
         bad=1
     fi
+    if [ "$bad" -eq 0 ]; then
+        echo "ok: $label release build is free of test-only verifier/signer code"
+    fi
+    check_features "$label" "$features" || bad=1
     if [ "$bad" -ne 0 ]; then
         exit 1
     fi
-    echo "ok: $label release build is free of test-only verifier/signer code"
 }
 
 check "default" ""

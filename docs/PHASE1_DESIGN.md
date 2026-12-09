@@ -184,8 +184,9 @@ Pulling per link gives backpressure: iOS (`canSendWriteWithoutResponse`, `periph
 CI release check (`scripts/check-release-artifacts.sh`):
 1. Build `bonghwa-core` in release mode with default features and with `unauthenticated`.
 2. Fail if the `.rlib` defines a symbol (`nm --defined-only`) whose path contains `InsecureTestVerifier` or `InsecureTestSigner`, or if it contains the fixed test secret string. A plain name search on the `.rlib` is not used: rustc records the names of cfg-stripped items in rlib metadata (for "item is gated behind feature" diagnostics), so names appear even in builds without the code. The script also checks that `nm` sees the crate's own symbols.
-2a. Positive control (`--self-test`, separate CI step): run the same check with `--features sim` added, which deliberately compiles the test verifier in. The step succeeds only if that check fails.
-3. From Phase 3: fail if `cargo tree -e features` shows `bonghwa-core/sim` enabled by any non-dev dependency edge.
+3. Fail if any shipping crate (`SHIP_CRATES` in the script; currently `bonghwa-core`) resolves `bonghwa-core` with feature `sim` over normal and build edges (`cargo tree -e normal,build,features`; dev edges are excluded because tests legitimately enable `sim`).
+4. Positive control (`--self-test`, separate CI step): run the same check with `--features sim` added, which deliberately compiles the test verifier in. The step succeeds only if the check fails and each of the three signals (symbols, secret, features) fired on its own.
+5. **Phase 3 TODO:** add the UniFFI bindings crate to `SHIP_CRATES`, and run signals 1 and 2 on the produced `cdylib`/`staticlib` as well as the rlib. After LTO and stripping, symbol names may be gone, so signal 2 (the secret string) may be the only one left; the self-test must then be run on a stripped artifact too.
 
 Integration tests in `core/tests/` are not `cfg(test)` for the library, so tests that need the test verifier declare `required-features = ["sim"]`.
 
