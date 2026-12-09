@@ -1,0 +1,26 @@
+[package]
+name = "bonghwa-core"
+description = "Sans-I/O core of the Bonghwa offline BLE mesh: frame codec, fragmentation, relay, simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Accept frames without signature verification. Shows a runtime warning. Never for release.
+unauthenticated = []
+# Deterministic in-memory mesh simulator and insecure test signer/verifier. Tests only.
+sim = []
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

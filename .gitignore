@@ -3,11 +3,12 @@ target/
 **/*.rs.bk
 # Cargo.lock is intentionally committed (reproducible builds, fuzz targets)
 
-# Fuzzing artifacts
-fuzz/artifacts/
-fuzz/target/
-fuzz/corpus/*/
-!fuzz/corpus/.gitkeep
+# Fuzzing artifacts (core/fuzz/ and any future fuzz crates)
+**/fuzz/artifacts/
+**/fuzz/target/
+**/fuzz/coverage/
+**/fuzz/corpus/*/
+!**/fuzz/corpus/.gitkeep
 
 # --- iOS / Xcode ---
 xcuserdata/
