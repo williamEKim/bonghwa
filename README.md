@@ -10,7 +10,7 @@
 
 - Bonghwa does **not** replace 119, 112, or any official emergency service.
 - It has **not** had an external security review. Do not rely on it for safety until it has.
-- Messages and presence may be observable by nearby radios. See `docs/THREAT_MODEL.md` once it exists.
+- Messages and presence may be observable by nearby radios. See `docs/THREAT_MODEL.md`.
 
 ## What it is
 

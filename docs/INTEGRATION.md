@@ -1,0 +1,27 @@
+# Integration Guide (UI rules)
+
+Rules for apps that embed Bonghwa. They follow from `docs/THREAT_MODEL.md`. This guide grows in Phase 3; the rules below are already binding.
+
+## Always visible
+
+- Bonghwa does not replace 119 or 112. Every SOS screen must keep a path to official emergency calls and say to keep trying them.
+- If `build_info().authenticated` is false, or an `AppEvent::InsecureBuild` is received, show a persistent warning that messages are not authenticated.
+
+## Received messages
+
+- **Never auto-link URLs, phone numbers, or addresses in STATUS text.** Show text as plain, non-interactive text. Do not render markup. A forged message with a link is the easiest phishing path in a disaster.
+- Show STATUS text as untrusted, attributed to "a nearby device", with its age.
+- Show a received SOS as "reported by a nearby device", with the age of the beacon and the reported location accuracy. Do not label it "verified" or "confirmed", even when the signature is valid. A valid signature does not mean the emergency is real.
+- If an event carries `clock_suspect`, show that the sender's time may be wrong.
+
+## Acknowledgments
+
+- `ACK/HEARD`: "Your SOS reached N nearby devices." Never "help is coming".
+- `ACK/RESPONDER`: "Someone nearby saw your SOS." Never "help is coming" or "rescuer on the way".
+- In the `unauthenticated` build, a received `SOS_CANCEL` is shown as "cancel claimed (unverified)" and the SOS stays visible.
+
+## Location
+
+- Ask the user, per SOS, whether to include location. Make the choice visible on the SOS screen.
+- Do not persist received locations longer than 30 minutes. Delete them when the incident is cancelled.
+- Do not upload received frames or locations anywhere when connectivity returns, unless the user explicitly chooses to share a specific one.

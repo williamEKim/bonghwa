@@ -22,7 +22,7 @@ iPhone 15 Pro (iOS 27.2.1) and Galaxy S24 (Android 17). Two real devices only, s
 ## Hard rules
 
 1. License is Apache-2.0. Record any third-party code in `THIRD_PARTY.md`. No GPL code copied.
-2. `core/` is sans-I/O. BLE I/O and time are injected through traits. No direct I/O in core.
+2. `core/` is sans-I/O. It never touches BLE, files, network, or clocks. The platform pushes inputs (`handle_pdu`, link events, `handle_timeout(now)`) and pulls outputs (`poll_transmit(link, buf)`, `poll_timeout()`, events). Time is passed in as a `now` argument (monotonic plus wall clock). Randomness, signature verification, and signing are injected through traits.
 3. Ship a deterministic in-memory mesh simulator inside core: N nodes; line, grid, and random topologies; packet loss rate; fixed seed. Test multi-hop relay, duplicate suppression, TTL, and flood scenarios. Default communication range assumption: about 20 m.
 4. The wire format reserves these fields from the start: `version`, `flags`, `type`, `ttl`, `message_id`, `sender_key_id`, `timestamp`, `signature_len`, `payload_len`. Crypto may be unimplemented, but the fields exist.
 5. A build without authentication uses the cargo feature `unauthenticated`. When it is on, a runtime warning is shown. Default is off.
