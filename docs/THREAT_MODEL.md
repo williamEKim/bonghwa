@@ -1,0 +1,68 @@
+# Threat Model
+
+**Scope:** Bonghwa protocol v1 and the `core` crate. Phase 1 (no cryptography) and the planned Phase 2 (signatures, Noise XX). Platform BLE glue is covered only where it affects identifiers.
+
+**Bottom line:** Bonghwa is not a replacement for 119. It has had no external security review. Do not rely on it for life safety.
+
+## 1. Assets
+
+- Delivery of genuine SOS beacons to people nearby.
+- The location and identity of people who send SOS or STATUS messages.
+- Battery and availability of the devices that relay.
+- The trust users place in what the UI shows ("someone heard you").
+
+## 2. Attackers
+
+| ID | Attacker | Capability |
+|---|---|---|
+| A1 | Passive observer | One or more BLE sniffers or phones within radio range. Records everything. |
+| A2 | Active nearby attacker | Commodity phones or BLE boards. Sends arbitrary PDUs, connects and reconnects, relays selectively, replays. |
+| A3 | Malicious user | Runs a genuine app build. Has valid keys like everyone else. |
+
+Out of scope: compromised phone OS, physical access to an unlocked device, a global or state-level adversary, RF jamming. Jamming cannot be defended by protocol design.
+
+## 3. What signatures do and do not prove
+
+**A signature proves integrity, not identity.** In Phase 2 every SOS carries a public key and a signature. A valid signature means only that the frame was not changed after it was signed by the holder of that key. Keys are generated freely on each device and rotate every 15 minutes, so **an attacker can create valid signatures with their own keys at any rate.** A verified SOS can be a fake SOS.
+
+What signatures do give:
+- Relays cannot alter a frame (location, kind, text) without detection.
+- `SOS_CANCEL` and the beacons of one incident are bound to the same key, so a third party cannot cancel someone else's SOS (Phase 2 only; in the `unauthenticated` build a cancel is shown but ignored for relaying).
+- Only verified frames enter the dedup cache, so an attacker cannot pre-insert a `message_id` to suppress a genuine frame.
+
+In Phase 1 there is no signature at all. Builds with the `unauthenticated` feature accept everything structurally valid and show a warning.
+
+## 4. Threats and mitigations
+
+| Threat | Mitigation | Residual |
+|---|---|---|
+| **Forged SOS** (false alarm, luring people to a place) | None by cryptography (see 3). Rate limits bound the volume. UI shows SOS as "reported by a nearby device", with age and accuracy. | Fully possible. Responders must treat every SOS as unverified. |
+| **False reassurance** (fake `ACK/HEARD` or `RESPONDER`) | UI wording: "received by N devices", "seen by someone", never "help is coming". | Possible. A victim may stop calling 119 if they trust it; the UI must say to keep trying official channels. |
+| **Flooding and spam** (radio, CPU, battery, cache eviction), including a new key per frame (Sybil) | **The defense line is the global budget**: at most 20 relayed frames/s per node, bounded queues, per-link byte and frame budgets, per-link admission quotas in the dedup cache and SOS store, dedup partitions so STATUS cannot evict SOS. Per-key limits help only against naive attackers. | Several attacker devices multiply per-link quotas. Per-link limits reset on reconnect. **Validly signed spam is relayed by honest nodes and then fills the relaying neighbor's quota slot at the next node; for the 30 min dedup lifetime that node then refuses everything from that neighbor, including a genuine SOS. One spam device sufficed in simulation (`docs/SIMULATOR.md`, S17, S21). Open; a fix is proposed, not applied.** Spam also crowds genuine beacons out of store-and-forward (16 newest per new link), and attacker devices can occupy all of a node's link slots. |
+| **Replay** in time or place | Dedup cache (30 min) plus timestamp window (20 min past, 5 min future), whose sum is below the dedup lifetime so a replay after dedup expiry is always stale. | Holds only if the receiver's wall clock does not jump backward and entries are not evicted early under flood. Senders whose clock is more than 5 min fast are dropped. |
+| **Suppression** (id squatting, TTL lowering, junk duplicates to trigger relay suppression) | Cache only after verification; duplicates count only if byte-identical; one TTL-upgrade re-relay per frame. | A relay can still drop frames silently; multiple paths are the only mitigation. |
+| **TTL inflation** | TTL clamped to the per-type maximum on receipt; at most 2 relays per frame per node. | None beyond bounded extra traffic. |
+| **Tracking via identifiers** | `sender_key_id` rotates every 15 min while idle (aligned with BLE address rotation) and at every app start. No identifiers in HELLO beyond the current key id. | The GATT service UUID marks a device as a Bonghwa user. During an active SOS the key is pinned for the whole incident and the sender is trackable, by design. Timing and RSSI correlation are not addressed. |
+| **HELLO replay** (A2 copies a neighbor's HELLO, still within the 20 min freshness window, and sends it on its own link to a victim node) | HELLO is accepted only inside the freshness window. Duplicate-link disconnects are limited to one per `duplicate_link_cooldown_ms` (60 s) per node. Key-change HELLOs are limited per link (`hello_rekey`, 1 per 30 s, burst 2) and charged to the link frame budget. **Full mitigation is Phase 2:** the Noise XX handshake binds the peer's key to the link, so a HELLO key that does not match the link's handshake key is rejected. | Until Phase 2 the key announced in HELLO is a claim, not a fact. Effects: (1) the victim node believes the attacker's link leads to the neighbor; SOS frames from that neighbor arriving on the attacker's link are flagged `first_hop` and answered with HEARD on the attacker's link (the real neighbor gets no false HEARD); (2) the victim node sees two links with the same key and, if its own key id is lower, closes the link where it is peripheral, which may be the genuine one: at most one such disconnect per cooldown; the platform reconnects; (3) stored SOS of the impersonated key are not forwarded on the attacker's link. |
+| **Parser attacks** (memory exhaustion, panics) | Bounded lengths everywhere, canonical decoding, one reassembly buffer per link, fuzz targets, no `unsafe`. | Platform BLE stacks are out of scope. |
+
+## 5. SOS location on strangers' devices
+
+- An SOS may include a location: latitude and longitude as degrees × 10^7 (encoding resolution about 1 cm; real accuracy is whatever the phone reports, sent in `accuracy_m`), plus an optional floor.
+- Including location is the sender's choice per SOS. Core never adds it. Default precision is what the phone provides, because rescuers need it; the platform may coarsen it before sending.
+- **Every device that relays the SOS holds the latest beacon, including its location, in memory for at most 30 minutes** after storing it (SOS store and dedup lifetime), and forwards it to new neighbors only while the beacon is less than 20 minutes old. A cancel removes it.
+- Core never writes received frames to disk. Integrators must not persist received locations longer than 30 minutes and must delete them on cancel (`docs/INTEGRATION.md`).
+- Anyone running a modified app can keep received locations indefinitely. A sender should assume any location they broadcast is public.
+- STATUS locations are not kept by core after delivery (the dedup cache stores only digests).
+
+## 6. Known limits
+
+- **R5:** "Verified" means integrity and key consistency only (section 3). Rule 8 protects caches, not truth. Integrators and users must not read "verified" as "real emergency".
+- **R10:** The simulator models connection intervals, per-PDU loss, link limits, and background suspension only approximately, and has no collisions or interference (`docs/SIMULATOR.md`, section 2). Its results show that the relay logic is correct and bounded and compare options; they do not predict delivery rates or latency in the field.
+- Delivery when the iOS app has been force-quit by the user is not guaranteed (`docs/SPIKE0.md`).
+- iPhone-to-iPhone discovery with both apps in the background is unverified.
+- HELLO is not bound to the link before Phase 2 (section 4, HELLO replay). No security decision may depend on `peer_key` or `first_hop` until then; `docs/INTEGRATION.md` must say so.
+
+## 7. Not defended
+
+Jamming; a compromised OS; an attacker who controls every path to a victim; correlation by a well-resourced observer with many sensors; social engineering through STATUS text; misuse by people who believe a fake SOS.

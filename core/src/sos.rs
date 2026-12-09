@@ -1,0 +1,452 @@
+//! SOS store: the latest verified beacon per incident, for store-and-forward
+//! to links that appear later (`docs/PHASE1_DESIGN.md` section 5.5).
+//!
+//! Location data in stored beacons lives only in memory and only for the
+//! configured lifetime (30 minutes by default).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::dedup::{Digest, MAX_SLOTS};
+use crate::ids::{IncidentId, KeyId};
+use crate::time::Instant;
+
+/// Identifies an incident: `(sender_key_id, incident_id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SosKey {
+    /// Sender key id (pinned for the whole incident).
+    pub sender: KeyId,
+    /// Incident id.
+    pub incident: IncidentId,
+}
+
+/// A stored beacon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBeacon {
+    /// Frame bytes; byte `TTL_OFFSET` holds the effective TTL it arrived with.
+    pub frame: Arc<[u8]>,
+    /// `sos_seq`.
+    pub seq: u16,
+    /// Digest of the signed region.
+    pub digest: Digest,
+    /// Frame timestamp (sender clock).
+    pub timestamp: u32,
+    /// Effective (clamped) TTL it arrived with.
+    pub ttl: u8,
+}
+
+#[derive(Debug, Clone)]
+enum State {
+    Active(StoredBeacon),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    state: State,
+    stored_at: Instant,
+    source_slot: Option<u8>,
+}
+
+/// What [`SosStore::peek`] says about a new beacon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peek {
+    /// New incident or a higher `sos_seq`.
+    Accept,
+    /// Same or older `sos_seq` than the stored beacon.
+    Superseded,
+    /// The incident was cancelled.
+    Cancelled,
+}
+
+/// Result of [`SosStore::offer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// First beacon of this incident.
+    New,
+    /// Replaced an older beacon.
+    Updated,
+    /// Not stored: same or older `sos_seq`.
+    Superseded,
+    /// Not stored: the incident was cancelled.
+    Cancelled,
+    /// Not stored: the source link's quota or the capacity is exhausted.
+    Rejected,
+}
+
+/// Counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SosStoreStats {
+    /// Entries removed at the end of their lifetime.
+    pub expired: u64,
+    /// Entries evicted to make room.
+    pub evicted: u64,
+    /// Offers refused by quota or capacity.
+    pub rejected: u64,
+}
+
+/// The SOS store.
+#[derive(Debug, Clone)]
+pub struct SosStore {
+    capacity: usize,
+    ttl_ms: u64,
+    quota_percent: usize,
+    map: BTreeMap<SosKey, Slot>,
+    stats: SosStoreStats,
+}
+
+/// Group used for capacity decisions: a slot index, or `MAX_SLOTS` for
+/// entries without a source.
+fn group(slot: Option<u8>) -> usize {
+    slot.map_or(MAX_SLOTS, usize::from)
+}
+
+impl SosStore {
+    /// Creates an empty store.
+    pub fn new(capacity: usize, ttl_ms: u64, quota_percent: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl_ms,
+            quota_percent,
+            map: BTreeMap::new(),
+            stats: SosStoreStats::default(),
+        }
+    }
+
+    fn quota(&self) -> usize {
+        (self.capacity.saturating_mul(self.quota_percent) / 100).max(1)
+    }
+
+    fn group_counts(&self) -> [usize; MAX_SLOTS + 1] {
+        let mut counts = [0usize; MAX_SLOTS + 1];
+        for s in self.map.values() {
+            if let Some(c) = counts.get_mut(group(s.source_slot)) {
+                *c += 1;
+            }
+        }
+        counts
+    }
+
+    /// Makes room for a new entry from `slot`. Returns false if the entry
+    /// must be rejected.
+    ///
+    /// Policy: a link may hold at most its quota. When the store is full,
+    /// the oldest entry of the largest group is evicted, but only if the new
+    /// entry's group is smaller than that group. A flooding link therefore
+    /// only displaces its own entries or those of other heavy contributors.
+    fn make_room(&mut self, slot: Option<u8>) -> bool {
+        let counts = self.group_counts();
+        let mine = counts.get(group(slot)).copied().unwrap_or(0);
+        if slot.is_some() && mine >= self.quota() {
+            return false;
+        }
+        if self.map.len() < self.capacity {
+            return true;
+        }
+        let Some((heavy, &heavy_count)) = counts
+            .iter()
+            .enumerate()
+            .max_by_key(|(g, c)| (**c, core::cmp::Reverse(*g)))
+        else {
+            return false;
+        };
+        if mine >= heavy_count {
+            return false;
+        }
+        let victim = self
+            .map
+            .iter()
+            .filter(|(_, s)| group(s.source_slot) == heavy)
+            .min_by_key(|(k, s)| (s.stored_at, **k))
+            .map(|(k, _)| *k);
+        match victim {
+            Some(k) => {
+                self.map.remove(&k);
+                self.stats.evicted += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Classifies a beacon without changing the store.
+    ///
+    /// A beacon is accepted only with a strictly higher `sos_seq`; an equal
+    /// `sos_seq` with different content is ignored (first wins).
+    pub fn peek(&self, key: &SosKey, seq: u16) -> Peek {
+        match self.map.get(key).map(|s| &s.state) {
+            None => Peek::Accept,
+            Some(State::Cancelled) => Peek::Cancelled,
+            Some(State::Active(b)) if seq > b.seq => Peek::Accept,
+            Some(State::Active(_)) => Peek::Superseded,
+        }
+    }
+
+    /// Stores a beacon if it is newer than what is held.
+    pub fn offer(
+        &mut self,
+        now: Instant,
+        key: SosKey,
+        beacon: StoredBeacon,
+        slot: Option<u8>,
+    ) -> Offer {
+        self.expire(now);
+        match self.peek(&key, beacon.seq) {
+            Peek::Cancelled => return Offer::Cancelled,
+            Peek::Superseded => return Offer::Superseded,
+            Peek::Accept => {}
+        }
+        if let Some(existing) = self.map.get_mut(&key) {
+            existing.state = State::Active(beacon);
+            existing.stored_at = now;
+            return Offer::Updated;
+        }
+        if !self.make_room(slot) {
+            self.stats.rejected += 1;
+            return Offer::Rejected;
+        }
+        self.map.insert(
+            key,
+            Slot {
+                state: State::Active(beacon),
+                stored_at: now,
+                source_slot: slot,
+            },
+        );
+        Offer::New
+    }
+
+    /// Marks an incident cancelled, dropping its beacon. The marker blocks
+    /// later beacons of the incident for the store lifetime. Returns true if
+    /// an active beacon was removed.
+    pub fn cancel(&mut self, now: Instant, key: SosKey, slot: Option<u8>) -> bool {
+        self.expire(now);
+        if let Some(existing) = self.map.get_mut(&key) {
+            let was_active = matches!(existing.state, State::Active(_));
+            existing.state = State::Cancelled;
+            existing.stored_at = now;
+            return was_active;
+        }
+        if self.make_room(slot) {
+            self.map.insert(
+                key,
+                Slot {
+                    state: State::Cancelled,
+                    stored_at: now,
+                    source_slot: slot,
+                },
+            );
+        } else {
+            self.stats.rejected += 1;
+        }
+        false
+    }
+
+    /// True if an active beacon of the incident is stored.
+    pub fn has_active(&self, key: &SosKey) -> bool {
+        matches!(self.map.get(key).map(|s| &s.state), Some(State::Active(_)))
+    }
+
+    /// True if the incident is marked cancelled.
+    pub fn is_cancelled(&self, key: &SosKey) -> bool {
+        matches!(self.map.get(key).map(|s| &s.state), Some(State::Cancelled))
+    }
+
+    /// Changes the entry lifetime (simulator experiments only).
+    #[cfg(feature = "sim")]
+    pub fn set_ttl(&mut self, ttl_ms: u64) {
+        self.ttl_ms = ttl_ms;
+    }
+
+    /// Removes entries at the end of their lifetime.
+    pub fn expire(&mut self, now: Instant) {
+        let ttl = self.ttl_ms;
+        let before = self.map.len();
+        self.map
+            .retain(|_, s| now.saturating_millis_since(s.stored_at) < ttl);
+        self.stats.expired += u64::try_from(before - self.map.len()).unwrap_or(0);
+    }
+
+    /// When the next entry expires.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.map
+            .values()
+            .map(|s| s.stored_at.saturating_add_millis(self.ttl_ms))
+            .min()
+    }
+
+    /// Active beacons to send to a new link: timestamp within `past_s` of
+    /// `now_unix`, effective TTL above 0, not sent by `exclude` (the new
+    /// peer's own key). Newest first, at most `limit`.
+    pub fn forwardable(
+        &self,
+        now_unix: u32,
+        past_s: u32,
+        exclude: Option<KeyId>,
+        limit: usize,
+    ) -> Vec<StoredBeacon> {
+        let mut out: Vec<(&SosKey, &StoredBeacon)> = self
+            .map
+            .iter()
+            .filter_map(|(k, s)| match &s.state {
+                State::Active(b) => Some((k, b)),
+                State::Cancelled => None,
+            })
+            .filter(|(k, b)| {
+                Some(k.sender) != exclude
+                    && b.ttl > 0
+                    && b.timestamp.saturating_add(past_s) >= now_unix
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(b.0)));
+        out.into_iter()
+            .take(limit)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    /// Detaches entries from a slot whose link went down.
+    pub fn forget_slot(&mut self, slot: u8) {
+        for s in self.map.values_mut() {
+            if s.source_slot == Some(slot) {
+                s.source_slot = None;
+            }
+        }
+    }
+
+    /// Entries (active and cancelled).
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// True if empty.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Active (not cancelled) incidents.
+    pub fn active_count(&self) -> usize {
+        self.map
+            .values()
+            .filter(|s| matches!(s.state, State::Active(_)))
+            .count()
+    }
+
+    /// Counters.
+    pub fn stats(&self) -> SosStoreStats {
+        self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::MessageId;
+
+    fn t(ms: u64) -> Instant {
+        Instant::from_millis(ms)
+    }
+
+    fn key(n: u8) -> SosKey {
+        SosKey {
+            sender: KeyId([n; 8]),
+            incident: MessageId([n; 8]),
+        }
+    }
+
+    fn beacon(seq: u16, ts: u32, d: u8) -> StoredBeacon {
+        StoredBeacon {
+            frame: Arc::from(vec![d; 4]),
+            seq,
+            digest: [d; 16],
+            timestamp: ts,
+            ttl: 5,
+        }
+    }
+
+    #[test]
+    fn supersede_rules() {
+        let mut s = SosStore::new(8, 1_000_000, 100);
+        assert_eq!(
+            s.offer(t(0), key(1), beacon(1, 100, 1), Some(0)),
+            Offer::New
+        );
+        assert_eq!(
+            s.offer(t(1), key(1), beacon(0, 90, 2), Some(0)),
+            Offer::Superseded
+        );
+        assert_eq!(
+            s.offer(t(1), key(1), beacon(1, 100, 3), Some(0)),
+            Offer::Superseded
+        );
+        assert_eq!(
+            s.offer(t(2), key(1), beacon(2, 130, 4), Some(0)),
+            Offer::Updated
+        );
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn cancel_blocks_later_beacons() {
+        let mut s = SosStore::new(8, 1_000_000, 100);
+        s.offer(t(0), key(1), beacon(1, 100, 1), Some(0));
+        assert!(s.cancel(t(1), key(1), Some(0)));
+        assert!(s.is_cancelled(&key(1)));
+        assert_eq!(
+            s.offer(t(2), key(1), beacon(9, 200, 2), Some(0)),
+            Offer::Cancelled
+        );
+        assert_eq!(s.active_count(), 0);
+        // Cancel before any beacon also blocks.
+        assert!(!s.cancel(t(3), key(2), Some(1)));
+        assert_eq!(
+            s.offer(t(4), key(2), beacon(0, 200, 2), Some(1)),
+            Offer::Cancelled
+        );
+    }
+
+    #[test]
+    fn expiry_after_ttl() {
+        let mut s = SosStore::new(8, 1_000, 100);
+        s.offer(t(0), key(1), beacon(1, 100, 1), None);
+        assert_eq!(s.next_expiry(), Some(t(1_000)));
+        s.expire(t(999));
+        assert_eq!(s.len(), 1);
+        s.expire(t(1_000));
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn quota_and_heavy_group_eviction() {
+        // capacity 4, quota 50 % = 2 per link
+        let mut s = SosStore::new(4, 1_000_000, 50);
+        assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert_eq!(s.offer(t(1), key(2), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert_eq!(
+            s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(1)), Offer::New);
+        assert_eq!(s.offer(t(4), key(5), beacon(0, 1, 1), Some(1)), Offer::New);
+        // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest of slot 0.
+        assert_eq!(s.offer(t(5), key(6), beacon(0, 1, 1), Some(2)), Offer::New);
+        assert_eq!(s.peek(&key(1), 0), Peek::Accept); // key 1 evicted
+        assert_eq!(s.stats().evicted, 1);
+    }
+
+    #[test]
+    fn forwardable_filters_and_orders() {
+        let mut s = SosStore::new(8, 1_000_000, 100);
+        s.offer(t(0), key(1), beacon(0, 1_000, 1), None);
+        s.offer(t(0), key(2), beacon(0, 2_000, 2), None);
+        let mut b = beacon(0, 2_100, 3);
+        b.ttl = 0;
+        s.offer(t(0), key(3), b, None);
+        s.offer(t(0), key(4), beacon(0, 100, 4), None); // too old
+        let f = s.forwardable(2_200, 1_200, Some(KeyId([2; 8])), 10);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].timestamp, 1_000);
+        let f = s.forwardable(2_200, 1_200, None, 1);
+        assert_eq!(f[0].timestamp, 2_000);
+    }
+}

@@ -1,0 +1,78 @@
+# Parameters
+
+Every tunable value and every behavior-relevant constant of `bonghwa-core`, with its default, unit, rationale, where it is defined, and which simulator scenarios exercise it.
+
+`core/tests/parameters.rs` parses the two tables below and fails if a row is missing, a row names something that does not exist, or a default differs from the code. Change the code and this file together.
+
+Rationale wording:
+- **No basis; estimate.** Nobody measured or derived it. It is a placeholder for the simulator or field data to replace.
+- **Derived.** Follows from another value or an invariant stated in the row.
+- **Measured.** Backed by `docs/SPIKE0.md` or simulator results (cited).
+
+Default formats: integers as plain digits; rates as `tokens / period ms, burst N`; ranges as `lo..=hi`; lists as `[a, b]`.
+
+Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and suppression sweep), S21 (store-filling key-churn spammer, late link), and S22 (Q16 comparison) are defined in `docs/SIMULATOR.md`.
+
+## Config (`core/src/config.rs`, `Config::default`)
+
+| Name | Default | Unit | Rationale | Defined in | Scenarios |
+|---|---|---|---|---|---|
+| `max_links` | `16` | links | Upper bound of the 16-bit link mask in dedup entries (`MAX_SLOTS`), not a platform figure. Real platforms allow fewer concurrent connections; the design assumes 7 for the simulator. No measurement on the test phones. | `core/src/config.rs` | S14, S20 |
+| `link_bytes` | `4096 / 1000 ms, burst 8192` | bytes | No basis; estimate. About 3x the byte rate of the critical frame budget at the largest frame (4 x 315 B/s), so frame budgets bind first. | `core/src/config.rs` | S5, S16 |
+| `link_critical_frames` | `4 / 1000 ms, burst 16` | frames | No basis; estimate. One relayed beacon per incident per 30 s needs far less; burst covers store-and-forward of up to 16 stored beacons on a new link. | `core/src/config.rs` | S5, S17, S21 |
+| `link_normal_frames` | `8 / 1000 ms, burst 16` | frames | No basis; estimate. | `core/src/config.rs` | S10, S16 |
+| `hello_rekey` | `1 / 30000 ms, burst 2` | HELLOs | Maintainer decision (step 2 review). Legitimate key changes happen every 15 min or after an incident; burst 2 covers a rotation right after link setup. | `core/src/config.rs` | S16 |
+| `malformed_limit` | `8` | inputs | No basis; estimate. Tolerates occasional corruption; a stream of garbage gets disconnected within a minute. | `core/src/config.rs` | S16 |
+| `malformed_window_ms` | `60000` | ms | No basis; estimate. | `core/src/config.rs` | S16 |
+| `hello_min_interval_ms` | `10000` | ms | No basis; estimate. Six times faster than `hello_interval_ms`, so honest peers never hit it. | `core/src/config.rs` | S16 |
+| `hello_interval_ms` | `60000` | ms | Derived: must be well below `peer_idle_timeout_ms` (a third). | `core/src/config.rs` | S11 |
+| `duplicate_link_cooldown_ms` | `60000` | ms | Maintainer decision (step 2 review); value is an estimate. Bounds HELLO-replay link drops to one per minute. | `core/src/config.rs` | S16 |
+| `peer_idle_timeout_ms` | `180000` | ms | No basis; estimate. Three missed HELLOs. | `core/src/config.rs` | S11, S16 |
+| `origin_sos` | `1 / 20000 ms, burst 3` | frames per key | Derived from the beacon schedule: 3 beacons in the first 60 s (burst 3), then one per 120 s. | `core/src/config.rs` | S5, S17 |
+| `origin_cancel` | `1 / 20000 ms, burst 3` | frames per key | Derived from the cancel schedule: 3 repeats within 90 s. | `core/src/config.rs` | S11 |
+| `origin_ack` | `6 / 60000 ms, burst 3` | frames per key | No basis; estimate. | `core/src/config.rs` | S17 |
+| `origin_status` | `6 / 60000 ms, burst 3` | frames per key | No basis; estimate. | `core/src/config.rs` | S10 |
+| `origin_table_capacity` | `256` | keys | No basis; estimate. Per-key limits only stop naive senders (`docs/THREAT_MODEL.md`); a key-churning sender always gets a fresh bucket. | `core/src/config.rs` | S17, S21 |
+| `dedup_critical_capacity` | `512` | entries | No basis; estimate. About 56 B per entry (28 KB). | `core/src/config.rs` | S17, S20, S22 |
+| `dedup_normal_capacity` | `1536` | entries | No basis; estimate. STATUS is in its own partition so it cannot evict SOS. | `core/src/config.rs` | S10, S17 |
+| `dedup_ttl_ms` | `1800000` | ms | Derived: must exceed `freshness_past_s + freshness_future_s` (25 min) with margin; 30 min. | `core/src/config.rs` | S13, S18, S22 |
+| `freshness_past_s` | `1200` | s | No basis; estimate. Must cover multi-hop and store-and-forward delay plus clock skew; 20 min chosen in the design (5.3). Directly limits how late a rescuer can receive an SOS (Q16). | `core/src/config.rs` | S13, S19, S22 |
+| `freshness_future_s` | `300` | s | No basis; estimate. Covers clock skew only. | `core/src/config.rs` | S13 |
+| `clock_suspect_future_s` | `60` | s | No basis; estimate. | `core/src/config.rs` | S13 |
+| `link_quota_percent` | `25` | % | No basis; estimate. With 25 %, at least four links must collude to fill a structure. | `core/src/config.rs` | S17, S21 |
+| `sos_store_capacity` | `64` | incidents | No basis; estimate. | `core/src/config.rs` | S11, S19, S21, S22 |
+| `sos_store_ttl_ms` | `1800000` | ms | Derived: must not exceed `dedup_ttl_ms` (threat model promise of at most 30 min). | `core/src/config.rs` | S19, S22 |
+| `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst so a new link is not rate-limited by its own store-and-forward. | `core/src/config.rs` | S11, S21 |
+| `jitter_critical_ms` | `10..=100` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
+| `jitter_other_ms` | `50..=500` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
+| `suppress_sos` | `6` | duplicates | No basis; estimate. Known to be unreachable for small neighborhoods (a node with d links can receive at most d - 1 duplicates before its own relay); to be set from S20. | `core/src/config.rs` | S20 |
+| `suppress_ack` | `4` | duplicates | No basis; estimate. | `core/src/config.rs` | S20 |
+| `suppress_status` | `3` | duplicates | No basis; estimate. | `core/src/config.rs` | S20 |
+| `link_queue_capacity` | `64` | frames | No basis; estimate. | `core/src/config.rs` | S5, S14 |
+| `global_queue_capacity` | `512` | frames | No basis; estimate. | `core/src/config.rs` | S5, S14 |
+| `relay_budget` | `20 / 1000 ms, burst 20` | frames | No basis; estimate. The flood defense line (`docs/THREAT_MODEL.md`). | `core/src/config.rs` | S5, S14, S17, S20 |
+| `key_rotation_ms` | `900000` | ms | Matches typical BLE resolvable private address rotation (about 15 min) on iOS and Android (design 4.3). Not measured on the test phones. | `core/src/config.rs` | (none) |
+| `beacon_offsets_ms` | `[0, 30000, 60000]` | ms | No basis; estimate. Fast repeats early, when a lost first beacon matters most. | `core/src/config.rs` | S19, S20 |
+| `beacon_interval_ms` | `120000` | ms | No basis; estimate. Battery against latency for late neighbors. | `core/src/config.rs` | S19, S22 |
+| `cancel_offsets_ms` | `[0, 30000, 90000]` | ms | No basis; estimate. | `core/src/config.rs` | S11 |
+| `sos_ttl` | `8` | hops | No basis; estimate (design Q14: 8 or 12, revisit after simulation). At the 20 m range assumption from `docs/SPIKE0.md`, 8 hops is at most about 160 m. | `core/src/config.rs` | S1, S2, S20 |
+| `status_ttl` | `4` | hops | No basis; estimate. | `core/src/config.rs` | S10 |
+| `ack_ttl` | `8` | hops | Derived: same reach as the SOS it answers. | `core/src/config.rs` | (none) |
+| `heard_memory_per_link` | `64` | incidents | Derived: matches `sos_store_capacity`. | `core/src/config.rs` | (none) |
+| `max_pending_events` | `1024` | events | No basis; estimate. Must be polled promptly (`docs/INTEGRATION.md`). | `core/src/config.rs` | S21 |
+
+## Constants (not configurable)
+
+| Name | Default | Unit | Rationale | Defined in | Scenarios |
+|---|---|---|---|---|---|
+| `MAX_PAYLOAD_LEN` | `192` | bytes | Maintainer decision (step 1 review). Largest v1 payload is 134 bytes; the rest is headroom for v2. | `core/src/limits.rs` | S12 |
+| `MAX_FRAME_LEN` | `315` | bytes | Derived: header 27 + key 32 + payload 192 + signature 64. | `core/src/limits.rs` | S12 |
+| `MIN_LINK_WRITE_LEN` | `20` | bytes | Derived: ATT default MTU 23 minus 3. | `core/src/limits.rs` | S12 |
+| `MAX_LINK_WRITE_LEN` | `512` | bytes | Derived: largest ATT attribute value. | `core/src/limits.rs` | S12 |
+| `MAX_FRAGMENTS` | `32` | PDUs | Derived: 315 bytes at 16 bytes per PDU need 20; 32 leaves room. | `core/src/limits.rs` | S12 |
+| `REASSEMBLY_TIMEOUT_MS` | `2000` | ms | No basis; estimate. A full frame at the smallest MTU is 20 PDUs; at 50 PDUs/s that is 0.4 s. | `core/src/limits.rs` | S12 |
+| `MAX_TEXT_LEN` | `120` | bytes | Maintainer decision (Q9). | `core/src/limits.rs` | S10 |
+| `MAX_SLOTS` | `16` | links | Derived: width of the `u16` link mask in dedup entries. | `core/src/dedup.rs` | S14 |
+| `MAX_TTL_CRITICAL` | `12` | hops | Design 4 (Q14 upper option). Clamp for SOS, SOS_CANCEL, ACK/RESPONDER. | `core/src/relay.rs` | S8, S18 |
+| `MAX_TTL_STATUS` | `6` | hops | No basis; estimate. | `core/src/relay.rs` | S8 |
+| `MAX_RELAYS_PER_FRAME` | `2` | relays | Maintainer decision (Phase 1 design decisions, TTL-raising replay): first relay plus one TTL upgrade. | `core/src/relay.rs` | S4, S9, S18 |

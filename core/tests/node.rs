@@ -1,0 +1,705 @@
+//! Node integration tests over a small in-memory network with the insecure
+//! test signer and verifier. Requires the `sim` feature.
+
+mod net;
+
+use bonghwa_core::auth::{InsecureTestSigner, InsecureTestVerifier};
+use bonghwa_core::dedup::Partition;
+use bonghwa_core::rng::SplitMix64;
+use bonghwa_core::wire::{
+    AckKind, CancelReason, Frame, MessageType, Payload, SosKind, StatusCode, TTL_OFFSET, Text,
+};
+use bonghwa_core::{
+    AppEvent, Config, KeyId, LinkId, LinkRole, MessageId, Node, NodeError, Now, PublicKey, SosRef,
+    SosRequest, StatusRequest,
+};
+use net::{Net, UNIX_BASE, WRITE_LEN, now_at};
+
+type TestNode = Node<SplitMix64, InsecureTestVerifier, InsecureTestSigner>;
+
+fn make(seed: u64) -> impl FnMut(usize, Now) -> TestNode {
+    move |i, now| {
+        let mut rng = SplitMix64::new(seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9));
+        let signer = InsecureTestSigner::new(&mut rng);
+        Node::new(Config::default(), now, rng, InsecureTestVerifier, signer).unwrap()
+    }
+}
+
+fn sos_req() -> SosRequest {
+    SosRequest {
+        kind: SosKind::TRAPPED,
+        people: 2,
+        battery: 40,
+        location: None,
+    }
+}
+
+fn sos_events(events: &[AppEvent]) -> Vec<&AppEvent> {
+    events
+        .iter()
+        .filter(|e| matches!(e, AppEvent::SosReceived { .. }))
+        .collect()
+}
+
+/// Returns the frame inside a single-fragment PDU.
+fn frame_of(pdu: &[u8]) -> Option<Frame> {
+    if pdu.len() < 4 || pdu[3] != 1 {
+        return None;
+    }
+    Frame::decode(&pdu[4..]).ok()
+}
+
+/// Wraps a frame in single-fragment PDUs (it must fit one PDU at WRITE_LEN).
+fn pdu_of(frame: &[u8], frag_id: u8) -> Vec<u8> {
+    let pdus =
+        bonghwa_core::frag::fragment(frame, frag_id, usize::from(WRITE_LEN)).expect("fragment");
+    assert_eq!(pdus.len(), 1);
+    pdus.into_iter().next().unwrap()
+}
+
+#[test]
+#[cfg(not(feature = "unauthenticated"))]
+fn no_insecure_warning_with_authenticating_verifier() {
+    let mut n = make(1)(0, now_at(0));
+    assert!(n.poll_event().is_none());
+}
+
+#[test]
+fn invalid_config_is_rejected() {
+    let mut rng = SplitMix64::new(1);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let config = Config {
+        freshness_past_s: 40 * 60,
+        ..Config::default()
+    };
+    let r = Node::new(config, now_at(0), rng, InsecureTestVerifier, signer);
+    assert!(matches!(r, Err(NodeError::Config(_))));
+}
+
+#[test]
+fn sos_crosses_five_hops_with_decreasing_ttl() {
+    let mut net = Net::line(6, make(7));
+    net.record = true;
+    net.run_for(1_000);
+    let incident = net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    let sender = net.nodes[0].key_id();
+    net.run_for(5_000);
+
+    for i in 1..6 {
+        let ev = net.take_events(i);
+        let s = sos_events(&ev);
+        assert_eq!(s.len(), 1, "node {i} got {s:?}");
+        let AppEvent::SosReceived {
+            sender: got,
+            incident_id,
+            first_hop,
+            ..
+        } = s[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*got, sender);
+        assert_eq!(*incident_id, incident);
+        assert_eq!(*first_hop, i == 1, "first_hop only at the neighbor");
+    }
+
+    // TTL on the wire: the default SOS TTL (8) from the origin, then one
+    // less per hop.
+    let origin_ttl = Config::default().sos_ttl;
+    for hop in 0..5 {
+        let ttl = net
+            .trace
+            .iter()
+            .filter(|(from, to, _)| *from == hop && *to == hop + 1)
+            .filter_map(|(_, _, p)| frame_of(p))
+            .find(|f| f.msg_type() == MessageType::Sos)
+            .map(|f| f.ttl)
+            .unwrap();
+        assert_eq!(ttl, origin_ttl - u8::try_from(hop).unwrap());
+    }
+
+    // The neighbor sent HEARD to the origin; no one else did.
+    let heard: Vec<_> = net
+        .take_events(0)
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AppEvent::AckReceived {
+                    kind: AckKind::Heard,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(heard.len(), 1);
+}
+
+#[test]
+fn ttl_limits_reach() {
+    let mut net = Net::line(16, make(8));
+    net.run_for(1_000);
+    net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    net.run_for(5_000);
+    // Origin TTL t reaches nodes 1..=t+1 (design S1); default t = 8.
+    let reach = usize::from(Config::default().sos_ttl) + 1;
+    for i in 1..16 {
+        let got = !sos_events(&net.take_events(i)).is_empty();
+        assert_eq!(got, i <= reach, "node {i}");
+    }
+}
+
+#[test]
+fn clique_delivers_once_and_relays_at_most_twice() {
+    let n = 6;
+    let mut net = Net::new(n, make(9));
+    for a in 0..n {
+        for b in a + 1..n {
+            net.connect(a, b);
+        }
+    }
+    net.run_for(1_000);
+    net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    net.run_for(5_000);
+    for i in 1..n {
+        assert_eq!(sos_events(&net.take_events(i)).len(), 1);
+        let st = net.nodes[i].stats();
+        assert!(st.relayed <= 2, "node {i} relayed {}", st.relayed);
+    }
+    let dups: u64 = (1..n).map(|i| net.nodes[i].stats().duplicates).sum();
+    assert!(dups > 0);
+    // Full clique: every node already heard it from the origin, so counter
+    // suppression should cancel most relays.
+    let total: u64 = (1..n).map(|i| net.nodes[i].stats().relayed).sum();
+    let suppressed: u64 = (1..n).map(|i| net.nodes[i].stats().relay_suppressed).sum();
+    assert!(total + suppressed >= u64::try_from(n - 1).unwrap());
+}
+
+#[test]
+fn beacons_follow_schedule_and_key_is_pinned() {
+    let mut net = Net::line(2, make(10));
+    net.run_for(1_000);
+    let start = net.now_ms;
+    let key = net.nodes[0].key_id();
+    net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    // 0, 30 s, 60 s, then every 120 s: in 20 min 1 + 2 + 9 = 12 beacons
+    // (60 s + 9 * 120 s = 1140 s <= 1200 s).
+    net.run_until(start + 20 * 60 * 1000);
+    let beacons = sos_events(&net.take_events(1)).len();
+    assert_eq!(beacons, 12);
+    // No rotation while the incident is active, although 15 min passed.
+    assert_eq!(net.nodes[0].key_id(), key);
+    assert_eq!(net.nodes[0].stats().key_rotations, 0);
+}
+
+#[test]
+fn cancel_stops_beacons_reaches_far_nodes_and_rotates_key() {
+    let mut net = Net::line(4, make(11));
+    net.run_for(1_000);
+    let key = net.nodes[0].key_id();
+    let incident = net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    net.run_for(10_000);
+    net.nodes[0]
+        .cancel_sos(now_at(net.now_ms), CancelReason::RESOLVED)
+        .unwrap();
+    net.run_for(1_000);
+    let ev = net.take_events(3);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        AppEvent::SosCancelled { sender, incident_id, reason }
+            if *sender == key && *incident_id == incident && *reason == CancelReason::RESOLVED
+    )));
+    // Cancel repeats at 0, 30 s, 90 s, then the incident closes and the key
+    // rotates. No beacons after the cancel.
+    net.run_for(120_000);
+    assert!(sos_events(&net.take_events(3)).is_empty());
+    assert_eq!(net.nodes[0].active_incident(), None);
+    assert_ne!(net.nodes[0].key_id(), key);
+    assert_eq!(net.nodes[0].stats().key_rotations, 1);
+    // A new incident can start.
+    assert!(net.nodes[0].send_sos(now_at(net.now_ms), sos_req()).is_ok());
+}
+
+#[test]
+fn responder_ack_reaches_origin_over_hops() {
+    let mut net = Net::line(4, make(12));
+    net.run_for(1_000);
+    let incident = net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    let sender = net.nodes[0].key_id();
+    net.run_for(2_000);
+    net.take_events(0);
+    net.nodes[3]
+        .send_responder_ack(
+            now_at(net.now_ms),
+            SosRef {
+                sender,
+                incident_id: incident,
+                sos_seq: 0,
+            },
+        )
+        .unwrap();
+    net.run_for(2_000);
+    let from = net.nodes[3].key_id();
+    assert!(net.take_events(0).iter().any(|e| matches!(
+        e,
+        AppEvent::AckReceived { kind: AckKind::Responder, from: f, incident_id, .. }
+            if *f == from && *incident_id == incident
+    )));
+}
+
+#[test]
+fn status_is_delivered_with_text() {
+    let mut net = Net::line(3, make(13));
+    net.run_for(1_000);
+    let text = Text::new("물 필요 / need water").unwrap();
+    net.nodes[0]
+        .send_status(
+            now_at(net.now_ms),
+            StatusRequest {
+                code: StatusCode::NEED_SUPPLIES,
+                location: None,
+                text: Some(text.clone()),
+            },
+        )
+        .unwrap();
+    net.run_for(3_000);
+    assert!(net.take_events(2).iter().any(|e| matches!(
+        e,
+        AppEvent::StatusReceived { status, .. } if status.text.as_ref() == Some(&text)
+    )));
+}
+
+#[test]
+fn store_and_forward_to_late_link() {
+    let mut net = Net::line(2, make(14));
+    net.add_isolated_check();
+    net.run_for(1_000);
+    net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    net.run_for(2_000);
+    // Node 0 leaves before its next beacon; node 2 arrives near node 1.
+    net.disconnect(0, 1);
+    net.connect(1, 2);
+    net.run_for(1_000);
+    let ev = net.take_events(2);
+    assert_eq!(sos_events(&ev).len(), 1, "stored beacon forwarded");
+    assert_eq!(net.nodes[1].stats().stored_forwarded, 1);
+}
+
+trait Isolated {
+    fn add_isolated_check(&mut self);
+}
+
+impl Isolated for Net<SplitMix64, InsecureTestVerifier, InsecureTestSigner> {
+    /// Adds a third node with no links (used by `store_and_forward_to_late_link`).
+    fn add_isolated_check(&mut self) {
+        let now = self.now();
+        let node = make(99)(2, now);
+        self.nodes.push(node);
+        self.events.push(Vec::new());
+        self.disconnects.push(Vec::new());
+        self.links.push(Vec::new());
+    }
+}
+
+/// Captures the SOS frame node 0 sent to node 1.
+fn capture_sos(net: &mut Net<SplitMix64, InsecureTestVerifier, InsecureTestSigner>) -> Vec<u8> {
+    net.record = true;
+    net.nodes[0]
+        .send_sos(now_at(net.now_ms), sos_req())
+        .unwrap();
+    net.run_for(2_000);
+    net.trace
+        .iter()
+        .filter(|(f, t, _)| *f == 0 && *t == 1)
+        .find_map(|(_, _, p)| {
+            frame_of(p)
+                .filter(|f| f.msg_type() == MessageType::Sos)
+                .map(|_| p[4..].to_vec())
+        })
+        .unwrap()
+}
+
+#[test]
+fn tampered_frame_is_rejected() {
+    let mut net = Net::line(2, make(15));
+    net.connect_spare();
+    net.run_for(1_000);
+    let mut frame = capture_sos(&mut net);
+    let last = frame.len() - 70; // inside the payload, before the signature
+    frame[last] ^= 0x01;
+    let before = net.nodes[2].stats().invalid_signature;
+    let now = now_at(net.now_ms);
+    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&frame, 7));
+    assert_eq!(net.nodes[2].stats().invalid_signature, before + 1);
+    // The filter drops all traffic from node 1, so the only input was the
+    // tampered frame.
+    assert!(sos_events(&net.take_events(2)).is_empty());
+}
+
+trait Spare {
+    fn connect_spare(&mut self);
+}
+
+impl Spare for Net<SplitMix64, InsecureTestVerifier, InsecureTestSigner> {
+    /// Adds node 2 linked to node 1 with no traffic filter. Node 2 drops
+    /// everything from node 1 so injected frames are the only input.
+    fn connect_spare(&mut self) {
+        self.add_isolated_check();
+        self.connect(1, 2);
+        self.filter = Box::new(|(from, to, _)| !(*from == 1 && *to == 2));
+    }
+}
+
+#[test]
+fn ttl_raising_replay_relays_at_most_twice() {
+    // Attacker (injecting on node 2's link from node 1) replays a captured
+    // SOS with TTL raised step by step.
+    let mut net = Net::line(2, make(16));
+    net.connect_spare();
+    net.add_isolated_check(); // node 3, linked to node 2 to observe relays
+    net.connect(2, 3);
+    net.run_for(1_000);
+    let captured = capture_sos(&mut net);
+    let mut frag_id = 0u8;
+    for ttl in [1u8, 2, 3, 5, 8, 12, 12, 200] {
+        let mut f = captured.clone();
+        f[TTL_OFFSET] = ttl;
+        frag_id = frag_id.wrapping_add(1);
+        let now = now_at(net.now_ms);
+        net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&f, frag_id));
+        net.run_for(2_000);
+    }
+    let st = net.nodes[2].stats();
+    assert!(st.relayed <= 2, "relayed {}", st.relayed);
+    assert_eq!(st.upgrades, 1);
+    assert_eq!(sos_events(&net.take_events(2)).len(), 1);
+}
+
+#[test]
+fn stale_and_future_frames_are_dropped() {
+    let mut net = Net::line(2, make(17));
+    net.connect_spare();
+    net.run_for(1_000);
+    let mut rng = SplitMix64::new(5);
+    let attacker = InsecureTestSigner::new(&mut rng);
+    let mk = |ts: u32, id: u8| {
+        let frame = Frame {
+            ignorable_flags: 0,
+            ttl: 3,
+            message_id: MessageId([id; 8]),
+            sender_key_id: KeyId([0; 8]),
+            timestamp: ts,
+            public_key: Some(PublicKey([0; 32])),
+            payload: Payload::Sos(bonghwa_core::wire::Sos {
+                incident_id: MessageId([id; 8]),
+                sos_seq: 0,
+                kind: SosKind::FIRE,
+                people: 1,
+                battery: 255,
+                location: None,
+            }),
+            signature: Vec::new(),
+        };
+        attacker.sign_frame(&frame).unwrap()
+    };
+    let now_unix = UNIX_BASE + 1;
+    let now = now_at(net.now_ms);
+    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix - 21 * 60, 1), 1));
+    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix + 6 * 60, 2), 2));
+    assert_eq!(net.nodes[2].stats().stale, 2);
+    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix + 2 * 60, 3), 3));
+    net.flush();
+    let ev = net.take_events(2);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        AppEvent::SosReceived {
+            clock_suspect: true,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn key_churning_spammer_is_bounded() {
+    // One link floods STATUS frames, each from a fresh key. Dedup occupancy
+    // from that link stays within its quota, origin table within capacity.
+    let mut net = Net::line(2, make(18));
+    net.connect_spare();
+    net.run_for(1_000);
+    let mut rng = SplitMix64::new(77);
+    let cfg = Config::default();
+    for i in 0..5_000u32 {
+        let signer = InsecureTestSigner::new(&mut rng);
+        let frame = Frame {
+            ignorable_flags: 0,
+            ttl: 1,
+            message_id: MessageId((u64::from(i) + 1).to_be_bytes()),
+            sender_key_id: KeyId([0; 8]),
+            timestamp: UNIX_BASE + u32::try_from(net.now_ms / 1000).unwrap(),
+            public_key: None,
+            payload: Payload::Status(bonghwa_core::wire::Status {
+                code: StatusCode::INFO,
+                location: None,
+                text: None,
+            }),
+            signature: Vec::new(),
+        };
+        let bytes = signer.sign_frame(&frame).unwrap();
+        let now = now_at(net.now_ms);
+        net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&bytes, i as u8));
+        if i % 50 == 0 {
+            net.run_for(100);
+        }
+    }
+    let sizes = net.nodes[2].sizes();
+    let occ = net.nodes[2].dedup_occupancy(Partition::Normal);
+    let quota = cfg.dedup_normal_capacity * cfg.link_quota_percent / 100;
+    assert!(occ.iter().all(|c| *c <= quota), "{occ:?}");
+    assert!(sizes.origin_keys <= cfg.origin_table_capacity);
+    assert!(sizes.queued_frames <= cfg.global_queue_capacity);
+    assert!(net.nodes[2].stats().rate_limited > 0);
+}
+
+#[test]
+fn malformed_flood_requests_disconnect_once() {
+    let mut net = Net::line(2, make(19));
+    net.run_for(1_000);
+    let now = now_at(net.now_ms);
+    for _ in 0..100 {
+        net.nodes[1].handle_pdu(now, LinkId(0), &[0xFF, 0, 0, 1, 9]);
+    }
+    net.flush();
+    assert_eq!(net.disconnects[1], vec![LinkId(0)]);
+}
+
+#[test]
+fn duplicate_link_closes_exactly_one() {
+    let mut net = Net::new(2, make(20));
+    // Both GATT roles: two links between the same pair.
+    let now = now_at(net.now_ms);
+    net.nodes[0]
+        .link_up(now, LinkId(100), WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    net.nodes[1]
+        .link_up(now, LinkId(200), WRITE_LEN, LinkRole::Peripheral)
+        .unwrap();
+    net.nodes[1]
+        .link_up(now, LinkId(201), WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    net.nodes[0]
+        .link_up(now, LinkId(101), WRITE_LEN, LinkRole::Peripheral)
+        .unwrap();
+    // Manual pumping: 0/100 <-> 1/200 and 0/101 <-> 1/201.
+    let pairs = [(100u64, 200u64), (101, 201)];
+    let mut buf = [0u8; 512];
+    for _ in 0..3 {
+        for (l0, l1) in pairs {
+            while let Some(n) = net.nodes[0].poll_transmit(now, LinkId(l0), &mut buf) {
+                net.nodes[1].handle_pdu(now, LinkId(l1), &buf[..n]);
+            }
+            while let Some(n) = net.nodes[1].poll_transmit(now, LinkId(l1), &mut buf) {
+                net.nodes[0].handle_pdu(now, LinkId(l0), &buf[..n]);
+            }
+        }
+    }
+    let mut closed = Vec::new();
+    for (i, node) in net.nodes.iter_mut().enumerate() {
+        while let Some(a) = node.poll_action() {
+            if let bonghwa_core::Action::Disconnect(l) = a {
+                closed.push((i, l));
+            }
+        }
+    }
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    let (i, l) = closed[0];
+    // The closed link is one where the closing node is peripheral.
+    assert!(matches!((i, l.0), (0, 101) | (1, 200)));
+}
+
+#[test]
+fn clock_regression_is_counted_and_ignored() {
+    let mut n = make(21)(0, now_at(10_000));
+    n.handle_timeout(now_at(5_000));
+    assert_eq!(n.stats().clock_regressions, 1);
+}
+
+#[test]
+fn second_sos_while_active_is_refused() {
+    let mut n = make(22)(0, now_at(0));
+    n.send_sos(now_at(0), sos_req()).unwrap();
+    assert_eq!(
+        n.send_sos(now_at(1), sos_req()),
+        Err(bonghwa_core::SendError::IncidentActive)
+    );
+}
+
+/// A HELLO frame signed by `signer`, timestamped `now`.
+fn hello_frame(signer: &InsecureTestSigner, now: Now) -> Vec<u8> {
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 0,
+        message_id: MessageId([7; 8]),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: now.unix.0,
+        public_key: None,
+        payload: Payload::Hello(bonghwa_core::wire::Hello {
+            proto_min: 1,
+            proto_max: 1,
+            capabilities: 0,
+            max_frame_len: 315,
+            active_sos: 0,
+        }),
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+/// A stand-in key whose id is above `than` (so the node under test is the
+/// one that resolves duplicate links).
+fn key_above(than: KeyId, salt: u8) -> InsecureTestSigner {
+    (0u8..=255)
+        .map(|i| PublicKey([i ^ salt; 32]))
+        .find(|pk| KeyId::from_public_key(pk) > than)
+        .map(InsecureTestSigner::with_key)
+        .unwrap()
+}
+
+#[test]
+fn replayed_hello_duplicate_disconnects_respect_cooldown() {
+    let mut node = make(30)(0, now_at(0));
+    let attacker_view = key_above(node.key_id(), 0x5A);
+    let mut t = 1_000;
+    for l in 1..=3u64 {
+        node.link_up(now_at(t), LinkId(l), WRITE_LEN, LinkRole::Peripheral)
+            .unwrap();
+    }
+    let inject = |node: &mut TestNode, t: u64, l: u64, id: u8| {
+        let f = hello_frame(&attacker_view, now_at(t));
+        node.handle_pdu(now_at(t), LinkId(l), &pdu_of(&f, id));
+    };
+    let disconnects = |node: &mut TestNode| {
+        let mut v = Vec::new();
+        while let Some(a) = node.poll_action() {
+            if let bonghwa_core::Action::Disconnect(l) = a {
+                v.push(l);
+            }
+        }
+        v
+    };
+    // The same key on links 1 and 2: one disconnect.
+    inject(&mut node, t, 1, 1);
+    inject(&mut node, t, 2, 2);
+    let first = disconnects(&mut node);
+    assert_eq!(first.len(), 1);
+    node.link_down(now_at(t), first[0]);
+    // Link 3 announces the same key within the cooldown: no disconnect.
+    t += 20_000;
+    inject(&mut node, t, 3, 3);
+    assert!(disconnects(&mut node).is_empty());
+    assert_eq!(node.stats().duplicate_link_disconnects, 1);
+    // After the cooldown (and the HELLO spacing) the next one is allowed.
+    t += 41_000;
+    inject(&mut node, t, 3, 4);
+    assert_eq!(disconnects(&mut node).len(), 1);
+    assert_eq!(node.stats().duplicate_link_disconnects, 2);
+}
+
+#[test]
+fn key_change_hellos_are_bounded_per_link() {
+    let mut node = make(31)(0, now_at(0));
+    let l = LinkId(1);
+    node.link_up(now_at(0), l, WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    let signers: Vec<InsecureTestSigner> = (1..=10u8)
+        .map(|i| InsecureTestSigner::with_key(PublicKey([i; 32])))
+        .collect();
+    let mut id = 0u8;
+    let mut send = |node: &mut TestNode, t: u64, s: &InsecureTestSigner| {
+        id = id.wrapping_add(1);
+        node.handle_pdu(now_at(t), l, &pdu_of(&hello_frame(s, now_at(t)), id));
+    };
+    // First HELLO sets the key; it is not a key change.
+    send(&mut node, 1_000, &signers[0]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[0])));
+    // Burst 2: two key changes in quick succession are accepted.
+    send(&mut node, 1_100, &signers[1]);
+    send(&mut node, 1_200, &signers[2]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[2])));
+    // The third within 30 s is dropped.
+    send(&mut node, 1_300, &signers[3]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[2])));
+    assert_eq!(node.peer_stats(l).unwrap().hello_rekey_limited, 1);
+    // One token per 30 s.
+    send(&mut node, 31_300, &signers[4]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[4])));
+    send(&mut node, 31_400, &signers[5]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[4])));
+    assert_eq!(node.stats().hello_rekey_limited, 2);
+}
+
+#[test]
+fn hellos_are_charged_to_the_link_frame_budget() {
+    // Same-key HELLOs within the spacing interval are dropped by the
+    // spacing rule, but each one still costs a normal-frame token first.
+    let mut node = make(32)(0, now_at(0));
+    let l = LinkId(1);
+    node.link_up(now_at(0), l, WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    let s = InsecureTestSigner::with_key(PublicKey([9; 32]));
+    let burst = Config::default().link_normal_frames.burst;
+    for i in 0..=burst {
+        let f = hello_frame(&s, now_at(1_000));
+        node.handle_pdu(now_at(1_000), l, &pdu_of(&f, i as u8));
+    }
+    assert_eq!(node.peer_stats(l).unwrap().frames_limited, 1);
+}
+
+fn kid(s: &InsecureTestSigner) -> KeyId {
+    use bonghwa_core::Signer;
+    KeyId::from_public_key(&s.public_key())
+}
+
+#[test]
+fn time_jump_does_not_burst_beacons_or_cancels() {
+    // The node is suspended (or the platform stops calling it) for 50 min
+    // right after starting an SOS. On resume it must send one beacon, keep
+    // the schedule spacing, and never report a deadline in the past.
+    let mut node = make(33)(0, now_at(0));
+    node.link_up(now_at(0), LinkId(1), WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    node.send_sos(now_at(0), sos_req()).unwrap();
+    let resume = 50 * 60 * 1000;
+    node.handle_timeout(now_at(resume));
+    let next = node.poll_timeout().unwrap().as_millis();
+    assert!(next > resume);
+    // Offsets [0, 30 s, 60 s]: the overdue 30 s beacon is sent now, the
+    // 60 s one is placed 30 s (its gap) later.
+    assert_eq!(next, resume + 30_000);
+
+    node.cancel_sos(now_at(resume + 1_000), CancelReason::RESOLVED)
+        .unwrap();
+    let later = resume + 40 * 60 * 1000;
+    node.handle_timeout(now_at(later));
+    let next = node.poll_timeout().unwrap().as_millis();
+    assert!(next > later);
+    // Cancel offsets [0, 30 s, 90 s]: the overdue 30 s repeat goes now, the
+    // 90 s one 60 s later; the incident is still open until it is sent.
+    assert_eq!(next, later + 60_000);
+    assert!(node.active_incident().is_some());
+    node.handle_timeout(now_at(later + 60_000));
+    assert!(node.active_incident().is_none());
+}
