@@ -43,8 +43,6 @@ pub use config::{Config, ConfigError, Rate};
 pub use error::{DecodeError, EncodeError, FragError, ReassemblyError};
 pub use events::DroppedEvents;
 pub use ids::{IncidentId, KeyId, MessageId, PublicKey};
-#[cfg(feature = "sim")]
-pub use node::LateSos;
 pub use node::{
     Action, AppEvent, Node, NodeError, NodeStats, SendError, Sizes, SosRef, SosRequest,
     StatusRequest, StoredSos,

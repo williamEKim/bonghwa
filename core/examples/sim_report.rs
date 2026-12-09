@@ -1,9 +1,8 @@
 //! Simulator sweeps (`docs/SIMULATOR.md`). Prints Markdown tables.
 //!
-//! `cargo run --release --features sim --example sim_report [amp|s17m|s20|s20j|s21|s21m|s22]`
+//! `cargo run --release --features sim --example sim_report [amp|s17m|s20|s20j|s21|s21m|s22|s23]`
 
 use bonghwa_core::IncidentId;
-use bonghwa_core::LateSos;
 use bonghwa_core::config::Config;
 use bonghwa_core::sim::adversary::{Relayer, SpamKind, Spammer, TtlMode};
 use bonghwa_core::sim::{Script, Sim, SimParams, adversary_rng, percentile, sos_request, topology};
@@ -583,17 +582,15 @@ const CAP: usize = 200;
 enum Opt {
     Base,
     A,
-    B,
     C,
 }
 
 impl Opt {
     fn name(self) -> &'static str {
         match self {
-            Opt::Base => "v1 (20 min window)",
+            Opt::Base => "v1 (no late display)",
             Opt::A => "(A) extended replay filter",
-            Opt::B => "(B) seq table",
-            Opt::C => "(C) display only",
+            Opt::C => "(C) display only (default)",
         }
     }
 }
@@ -603,7 +600,12 @@ const WINDOW_S: u32 = 60 * 60;
 fn params(opt: Opt, seed: u64) -> SimParams {
     let mut p = SimParams::new(seed);
     match opt {
-        Opt::Base => {}
+        Opt::Base => {
+            // Display window equal to the relay window: no late display;
+            // store lifetime as before this change (30 min).
+            p.config.sos_display_window_s = p.config.freshness_past_s;
+            p.config.sos_store_ttl_ms = 30 * 60_000;
+        }
         Opt::A => {
             p.config = Config {
                 freshness_past_s: WINDOW_S,
@@ -612,14 +614,8 @@ fn params(opt: Opt, seed: u64) -> SimParams {
                 ..p.config
             };
         }
-        Opt::B => {
-            p.late_sos = LateSos::SeqTable {
-                window_s: WINDOW_S,
-                capacity: 256,
-            };
-        }
         Opt::C => {
-            p.late_sos = LateSos::DisplayOnly { window_s: WINDOW_S };
+            p.config.sos_display_window_s = WINDOW_S;
         }
     }
     p
@@ -650,7 +646,6 @@ struct S22Run {
     rescuer: bool,
     rescuer_age_s: Option<u64>,
     mem: usize,
-    late_table: usize,
     evicted: u64,
     redisplays: u64,
     replay_tx: u64,
@@ -727,7 +722,6 @@ fn s22_run(opt: Opt, attack: Attack, seed: u64) -> S22Run {
         rescuer: rescuer.is_some(),
         rescuer_age_s: rescuer.map(|r| (r.first_ms - t0) / 1000),
         mem: sim.peaks.approx_bytes(),
-        late_table: sim.peaks.late_table,
         evicted,
         redisplays: events_after - events_before,
         replay_tx: victim_sends(&sim) - tx_before,
@@ -738,14 +732,14 @@ fn s22_run(opt: Opt, attack: Attack, seed: u64) -> S22Run {
 fn s22() {
     println!("### S22: Q16 options for late rescuers\n");
     println!(
-        "Victim sends SOS (3 beacons) and dies at 70 s. Cluster of 4 plus a 3-hop relay line; a rescuer connects to the end of the line 40 min after the SOS. Window for A, B, C: {} min. Spam: 2 key-churn SOS devices (2/s each) from 2 min. Replay: 2 devices capture the victim's 3 beacons and replay them at 45, 60, 75, 90 min. Memory: peak over nodes of dedup + store + table, approximate bytes. Re-displays: SosReceived events for the victim's incident after 44 min (all nodes). Replay (other place): one device records next to the cluster, leaves at 5 min, and from 44 min plays the recording to a separate 4-node line that never heard the victim; \"Far group shown\" counts nodes there that displayed it. Replay tx: frames of the victim's incident sent by honest nodes after 44 min (relays caused by replays; the attackers' own 24 sends are not counted). {SEEDS} seeds.\n",
+        "Victim sends SOS (3 beacons) and dies at 70 s. Cluster of 4 plus a 3-hop relay line; a rescuer connects to the end of the line 40 min after the SOS. Window for A and C: {} min. Spam: 2 key-churn SOS devices (2/s each) from 2 min. Replay: 2 devices capture the victim's 3 beacons and replay them at 45, 60, 75, 90 min. Memory: peak over nodes of dedup + store + table, approximate bytes. Re-displays: SosReceived events for the victim's incident after 44 min (all nodes). Replay (other place): one device records next to the cluster, leaves at 5 min, and from 44 min plays the recording to a separate 4-node line that never heard the victim; \"Far group shown\" counts nodes there that displayed it. Replay tx: frames of the victim's incident sent by honest nodes after 44 min (relays caused by replays; the attackers' own 24 sends are not counted). {MSEEDS} seeds; rescuer rate with Wilson 95 % interval.\n",
         WINDOW_S / 60
     );
     println!(
-        "| Option | Attack | Rescuer received | Age at rescuer (s) | Peak memory (KB) | Peak table | evicted_early | Re-displays | Replay tx | Far group shown |"
+        "| Option | Attack | Rescuer received | Age at rescuer (s) | Peak memory (KB) | evicted_early | Re-displays | Replay tx | Far group shown |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
-    for opt in [Opt::Base, Opt::A, Opt::B, Opt::C] {
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for opt in [Opt::Base, Opt::A, Opt::C] {
         for attack in [
             Attack::None,
             Attack::Spam,
@@ -753,7 +747,7 @@ fn s22() {
             Attack::SpamReplay,
             Attack::PlaceReplay,
         ] {
-            let runs: Vec<S22Run> = (0..SEEDS)
+            let runs: Vec<S22Run> = (0..MSEEDS)
                 .map(|s| s22_run(opt, attack, 4_000 + s))
                 .collect();
             let got = runs.iter().filter(|r| r.rescuer).count();
@@ -763,11 +757,10 @@ fn s22() {
                 .map(|x| x as f64)
                 .collect();
             println!(
-                "| {} | {} | {}/{} | {} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1}/4 |",
+                "| {} | {} | {} | {} | {:.0} | {:.0} | {:.1} | {:.1} | {:.1}/4 |",
                 opt.name(),
                 attack.name(),
-                got,
-                runs.len(),
+                fmt_rate(got as u64, runs.len() as u64),
                 if ages.is_empty() {
                     "-".into()
                 } else {
@@ -779,7 +772,6 @@ fn s22() {
                         .map(|r| r.mem as f64 / 1024.0)
                         .collect::<Vec<_>>()
                 ),
-                mean(&runs.iter().map(|r| r.late_table as f64).collect::<Vec<_>>()),
                 mean(&runs.iter().map(|r| r.evicted as f64).collect::<Vec<_>>()),
                 mean(&runs.iter().map(|r| r.redisplays as f64).collect::<Vec<_>>()),
                 mean(&runs.iter().map(|r| r.replay_tx as f64).collect::<Vec<_>>()),
@@ -790,6 +782,147 @@ fn s22() {
                         .collect::<Vec<_>>()
                 ),
             );
+        }
+    }
+    println!();
+}
+
+// ---------------------------------------------------------------------
+// S23: carriers scatter; time to reach a rescuer who is not nearby
+// ---------------------------------------------------------------------
+
+const RANGE_M: f64 = 20.0;
+
+fn unit(rng: &mut bonghwa_core::rng::SplitMix64) -> f64 {
+    (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+struct S23Run {
+    /// Rescuer reception time after the SOS, ms.
+    rescuer_ms: Option<u64>,
+    /// Share of other nodes that displayed it within the relay window.
+    coverage: f64,
+}
+
+const S23_CHECK_MIN: [u64; 4] = [30, 40, 50, 60];
+
+/// `n` nodes in a `side` x `side` m square. Node 0 is the victim, 1-3 are
+/// next to it (within 5 m) when it sends at `t0`; the victim dies 70 s
+/// later and never moves. Every node except the victim takes a random step
+/// of up to `step` m (uniform direction and length, reflected at the
+/// border) every `epoch` ms from `t0` + 3 min. The rescuer (last node)
+/// appears at a uniform random position at `t0` + `arrive_min` and walks.
+/// Pairs within 20 m are in range; the simulator links them after its
+/// setup delay and drops the link when they leave range.
+fn s23_run(opt: Opt, side: f64, arrive_min: u64, seed: u64) -> S23Run {
+    let n = 30;
+    let rescuer = n - 1;
+    let mut sim = Sim::new(params(opt, seed), n);
+    let mut rng = adversary_rng(seed, 99);
+    let c = side / 2.0;
+    let mut pos: Vec<(f64, f64)> = (0..n)
+        .map(|i| match i {
+            0 => (c, c),
+            1..=3 => (
+                c + 5.0 * unit(&mut rng) - 2.5,
+                c + 5.0 * unit(&mut rng) - 2.5,
+            ),
+            _ => (side * unit(&mut rng), side * unit(&mut rng)),
+        })
+        .collect();
+    let t0 = MIN;
+    let step = 60.0;
+    let epoch = MIN;
+    let end = t0 + 60 * MIN;
+    let mut in_range: std::collections::BTreeSet<(usize, usize)> = Default::default();
+    sim.at(t0, Script::SendSos(0, sos_request()));
+    sim.at(t0 + 70_000, Script::Kill(0));
+    let mut t = 0;
+    while t <= end {
+        let present = |i: usize| i != rescuer || t >= t0 + arrive_min * MIN;
+        let mut now_in = std::collections::BTreeSet::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                if !present(a) || !present(b) {
+                    continue;
+                }
+                let (dx, dy) = (pos[a].0 - pos[b].0, pos[a].1 - pos[b].1);
+                if dx * dx + dy * dy <= RANGE_M * RANGE_M {
+                    now_in.insert((a, b));
+                }
+            }
+        }
+        for &(a, b) in now_in.difference(&in_range) {
+            sim.in_range_at(a, b, t);
+        }
+        for &(a, b) in in_range.difference(&now_in) {
+            sim.at(t, Script::OutOfRange(a, b));
+        }
+        in_range = now_in;
+        sim.run_until(t + epoch - 1);
+        if t >= t0 + 3 * MIN {
+            for (i, p) in pos.iter_mut().enumerate().skip(1) {
+                let ang = unit(&mut rng) * std::f64::consts::TAU;
+                let len = step * unit(&mut rng);
+                let reflect = |v: f64| {
+                    let v = v.abs();
+                    if v > side { 2.0 * side - v } else { v }
+                };
+                p.0 = reflect(p.0 + len * ang.cos());
+                p.1 = reflect(p.1 + len * ang.sin());
+                if i == rescuer && t + epoch < t0 + arrive_min * MIN {
+                    // Placed fresh when it appears.
+                    *p = (side * unit(&mut rng), side * unit(&mut rng));
+                }
+            }
+        }
+        t += epoch;
+    }
+    let id = incident(&sim, 0);
+    let rescuer_ms = sim.received(rescuer, id).map(|r| r.first_ms - t0);
+    let by = t0 + 20 * MIN;
+    let coverage = (1..rescuer)
+        .filter(|i| sim.received(*i, id).is_some_and(|r| r.first_ms <= by))
+        .count() as f64
+        / (rescuer - 1) as f64;
+    S23Run {
+        rescuer_ms,
+        coverage,
+    }
+}
+
+fn s23() {
+    println!("### S23: scattering carriers, rescuer not nearby\n");
+    println!(
+        "30 nodes in a square; range 20 m (unit disk). Victim 0 and three carriers within 5 m of it; the victim sends SOS at t0 (beacons at 0, 30, 60 s) and dies at 70 s. From t0 + 3 min every node except the victim takes a random step of up to 60 m per minute (about walking pace), reflected at the border; in-range pairs are recomputed each minute and linked or unlinked by the simulator. The rescuer appears at a random position at t0 + 25 min or t0 + 40 min (after the 20 min relay window) and walks too. Rescuer columns: share of runs in which the rescuer displayed the SOS by that time after t0 (Wilson 95 %). Coverage 20 min: mean share of the other 28 nodes that displayed it within the relay window (everything they can carry onward). {MSEEDS} seeds per cell. The mobility model is described in `docs/SIMULATOR.md`.\n"
+    );
+    print!("| Option | Side (m) | Mean neighbors | Rescuer arrives |");
+    for m in S23_CHECK_MIN {
+        print!(" Rescuer {m} min |");
+    }
+    println!(" Coverage 20 min |");
+    println!(
+        "|---|---|---|---|{}---|",
+        "---|".repeat(S23_CHECK_MIN.len())
+    );
+    for side in [200.0f64, 400.0] {
+        let nb = 29.0 * std::f64::consts::PI * RANGE_M * RANGE_M / (side * side);
+        for arrive in [25u64, 40] {
+            for opt in [Opt::Base, Opt::A, Opt::C] {
+                let runs: Vec<S23Run> = (0..MSEEDS)
+                    .map(|s| s23_run(opt, side, arrive, 23_000 + s))
+                    .collect();
+                print!("| {} | {side:.0} | {nb:.1} | {arrive} min |", opt.name());
+                for m in S23_CHECK_MIN {
+                    let k = runs
+                        .iter()
+                        .filter(|r| r.rescuer_ms.is_some_and(|x| x <= m * MIN))
+                        .count() as u64;
+                    print!(" {} |", fmt_rate(k, MSEEDS));
+                }
+                let v: Vec<f64> = runs.iter().map(|r| r.coverage).collect();
+                println!(" {} |", fmt_ci(&v));
+            }
         }
     }
     println!();
@@ -819,5 +952,8 @@ fn main() {
     }
     if is("s22") {
         s22();
+    }
+    if is("s23") {
+        s23();
     }
 }

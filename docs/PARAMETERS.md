@@ -11,7 +11,7 @@ Rationale wording:
 
 Default formats: integers as plain digits; rates as `tokens / period ms, burst N`; ranges as `lo..=hi`; lists as `[a, b]`.
 
-Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and suppression sweep), S21 (store-filling key-churn spammer, late link), and S22 (Q16 comparison) are defined in `docs/SIMULATOR.md`.
+Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and suppression sweep), S20j (relay jitter sweep), S21 and S21m (store-filling key-churn spammer, late link), S22 (Q16 comparison), S23 (scattering carriers), and AMP (re-processing of evicted dedup entries) are defined in `docs/SIMULATOR.md`.
 
 ## Config (`core/src/config.rs`, `Config::default`)
 
@@ -35,12 +35,13 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `dedup_critical_capacity` | `512` | entries | No basis; estimate. About 56 B per entry (28 KB). | `core/src/config.rs` | S17, S20, S22 |
 | `dedup_normal_capacity` | `1536` | entries | No basis; estimate. STATUS is in its own partition so it cannot evict SOS. | `core/src/config.rs` | S10, S17 |
 | `dedup_ttl_ms` | `1800000` | ms | Derived: must exceed `freshness_past_s + freshness_future_s` (25 min) with margin; 30 min. | `core/src/config.rs` | S13, S18, S22 |
-| `freshness_past_s` | `1200` | s | No basis; estimate. Must cover multi-hop and store-and-forward delay plus clock skew; 20 min chosen in the design (5.3). Directly limits how late a rescuer can receive an SOS (Q16). | `core/src/config.rs` | S13, S19, S22 |
+| `freshness_past_s` | `1200` | s | No basis; estimate. Must cover multi-hop and store-and-forward delay plus clock skew; 20 min chosen in the design (5.3). Relay window: older SOS are only shown (`sos_display_window_s`). | `core/src/config.rs` | S13, S19, S22 |
 | `freshness_future_s` | `300` | s | No basis; estimate. Covers clock skew only. | `core/src/config.rs` | S13 |
 | `clock_suspect_future_s` | `60` | s | No basis; estimate. | `core/src/config.rs` | S13 |
 | `link_quota_percent` | `25` | % | No basis; estimate. With 25 %, at least four links must collude to fill a structure. In the dedup cache a link at its share evicts its own oldest entry (never refused); in the SOS store a link at its share is refused. | `core/src/config.rs` | S17, S21 |
 | `sos_store_capacity` | `64` | incidents | No basis; estimate. | `core/src/config.rs` | S11, S19, S21, S22 |
-| `sos_store_ttl_ms` | `1800000` | ms | Derived: must not exceed `dedup_ttl_ms` (threat model promise of at most 30 min). | `core/src/config.rs` | S19, S22 |
+| `sos_store_ttl_ms` | `3600000` | ms | Maintainer decision (Q16 option C): 60 min location retention, capped by `MAX_SOS_RETENTION_MS`. The node uses `min(sos_store_ttl_ms, 1000 x max(sos_display_window_s, freshness_past_s))`, so lowering the display window shortens retention. | `core/src/config.rs` | S19, S22, S23 |
+| `sos_display_window_s` | `3600` | s | Maintainer decision (Q16 option C): an SOS 20-60 min old is shown as late, never relayed or stored; stored beacons up to this age go to new links with TTL 0. The app may lower it (at most `MAX_SOS_RETENTION_MS`). Window length not swept. | `core/src/config.rs` | S22, S23 |
 | `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst so a new link is not rate-limited by its own store-and-forward. | `core/src/config.rs` | S11, S21 |
 | `jitter_critical_ms` | `10..=100` | ms | No basis; estimate. Swept in S20j (`docs/SIMULATOR.md`); not changed. | `core/src/config.rs` | S20, S20j |
 | `jitter_other_ms` | `50..=500` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
@@ -73,6 +74,7 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `MAX_TEXT_LEN` | `120` | bytes | Maintainer decision (Q9). | `core/src/limits.rs` | S10 |
 | `MAX_SLOTS` | `16` | links | Derived: width of the `u16` link mask in dedup entries. | `core/src/dedup.rs` | S14 |
 | `MAX_LINKS_PER_KEY` | `2` | links | Maintainer decision (phase 1 hardening, item 1). Two links per peer key cover both GATT roles; a third is refused. Automatic duplicate-link closing is off until Phase 2 binds HELLO to the link. | `core/src/peers.rs` | S16 |
+| `MAX_SOS_RETENTION_MS` | `3600000` | ms | Maintainer decision (Q16 option C): the 60 min retention promise in `docs/THREAT_MODEL.md` section 5. Upper bound for `sos_store_ttl_ms` and `sos_display_window_s`. | `core/src/config.rs` | S22 |
 | `MAX_TTL_CRITICAL` | `12` | hops | Design 4 (Q14 upper option). Clamp for SOS, SOS_CANCEL, ACK/RESPONDER. | `core/src/relay.rs` | S8, S18 |
 | `MAX_TTL_STATUS` | `6` | hops | No basis; estimate. | `core/src/relay.rs` | S8 |
 | `MAX_RELAYS_PER_FRAME` | `2` | relays | Maintainer decision (Phase 1 design decisions, TTL-raising replay): first relay plus one TTL upgrade. | `core/src/relay.rs` | S4, S9, S18 |

@@ -215,6 +215,7 @@ mod tests {
             clock_suspect: false,
             link: LinkId(0),
             first_hop: false,
+            late: false,
         }
     }
 

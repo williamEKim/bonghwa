@@ -418,7 +418,8 @@ fn stale_and_future_frames_are_dropped() {
     };
     let now_unix = UNIX_BASE + 1;
     let now = now_at(net.now_ms);
-    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix - 21 * 60, 1), 1));
+    // Older than the 60 min display window, and too far in the future.
+    net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix - 61 * 60, 1), 1));
     net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix + 6 * 60, 2), 2));
     assert_eq!(net.nodes[2].stats().stale, 2);
     net.nodes[2].handle_pdu(now, LinkId(1), &pdu_of(&mk(now_unix + 2 * 60, 3), 3));
@@ -807,4 +808,280 @@ fn full_event_queue_drops_status_before_sos_and_reports_it() {
     assert_eq!(marker, d.total());
     // The SOS list can be rebuilt from the store.
     assert_eq!(node.stored_sos(now_at(t)).len(), 3);
+}
+
+// ---------------------------------------------------------------------
+// Late SOS (Q16 option C)
+// ---------------------------------------------------------------------
+
+type TestNet = Net<SplitMix64, InsecureTestVerifier, InsecureTestSigner>;
+
+fn sos_payload(incident: u8, seq: u16) -> Payload {
+    Payload::Sos(bonghwa_core::wire::Sos {
+        incident_id: MessageId([incident; 8]),
+        sos_seq: seq,
+        kind: SosKind::TRAPPED,
+        people: 1,
+        battery: 50,
+        location: None,
+    })
+}
+
+fn cancel_payload(incident: u8) -> Payload {
+    Payload::SosCancel(bonghwa_core::wire::SosCancel {
+        incident_id: MessageId([incident; 8]),
+        reason: CancelReason::RESOLVED,
+    })
+}
+
+fn signed(signer: &InsecureTestSigner, ts: u32, id: u8, payload: Payload) -> Vec<u8> {
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 5,
+        message_id: MessageId([id; 8]),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: ts,
+        public_key: None,
+        payload,
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+fn late_events(events: &[AppEvent]) -> Vec<(u16, u32)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::SosReceived {
+                late: true,
+                sos,
+                age_s,
+                ..
+            } => Some((sos.sos_seq, *age_s)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn inject(net: &mut TestNet, to: usize, from: u64, frame: &[u8], fid: u8) {
+    let now = net.now();
+    net.nodes[to].handle_pdu(now, LinkId(from), &pdu_of(frame, fid));
+    net.flush();
+}
+
+#[test]
+fn late_sos_is_shown_once_and_never_relayed_or_stored() {
+    let mut net = Net::line(3, make(40));
+    net.run_for(1_000);
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(41));
+    let ts = net.now().unix.0 - 30 * 60;
+    let f = signed(&victim, ts, 1, sos_payload(1, 0));
+    inject(&mut net, 1, 0, &f, 1);
+    let ev = net.take_events(1);
+    let late = late_events(&ev);
+    assert_eq!(late.len(), 1);
+    assert!(late[0].1 >= 30 * 60);
+    assert_eq!(net.nodes[1].stats().late_shown, 1);
+    assert!(net.nodes[1].stored_sos(net.now()).is_empty());
+    assert!(!net.nodes[1].has_stored_sos(kid(&victim), MessageId([1; 8])));
+    // Not relayed, and no HEARD back.
+    net.run_for(5_000);
+    assert!(sos_events(&net.take_events(2)).is_empty());
+    assert!(sos_events(&net.take_events(0)).is_empty());
+    // The same frame again is a duplicate.
+    inject(&mut net, 1, 0, &f, 2);
+    assert!(sos_events(&net.take_events(1)).is_empty());
+}
+
+#[test]
+fn display_window_can_be_lowered() {
+    let make_w = |i: usize, now: Now| {
+        let mut rng = SplitMix64::new(42 ^ (i as u64 + 1));
+        let signer = InsecureTestSigner::new(&mut rng);
+        let config = Config {
+            sos_display_window_s: 25 * 60,
+            ..Config::default()
+        };
+        Node::new(config, now, rng, InsecureTestVerifier, signer).unwrap()
+    };
+    let mut net = Net::line(2, make_w);
+    net.run_for(1_000);
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(43));
+    let now = net.now().unix.0;
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 30 * 60, 1, sos_payload(1, 0)),
+        1,
+    );
+    assert!(sos_events(&net.take_events(1)).is_empty());
+    assert_eq!(net.nodes[1].stats().stale, 1);
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 22 * 60, 2, sos_payload(2, 0)),
+        2,
+    );
+    assert_eq!(late_events(&net.take_events(1)).len(), 1);
+    assert_eq!(
+        net.nodes[1].config().effective_sos_store_ttl_ms(),
+        25 * 60_000
+    );
+}
+
+#[test]
+fn stored_beacon_past_relay_window_goes_to_a_new_link_with_ttl_0() {
+    let mut net = Net::new(4, make(44));
+    net.connect(0, 1);
+    net.run_for(1_000);
+    let now = net.now();
+    net.nodes[0].send_sos(now, sos_req()).unwrap();
+    net.run_for(2_000);
+    net.disconnect(0, 1);
+    assert_eq!(sos_events(&net.take_events(1)).len(), 1);
+    // 25 min later node 2 links to node 1, and node 3 to node 2.
+    net.run_for(25 * 60_000);
+    net.connect(2, 3);
+    net.run_for(1_000);
+    net.record = true;
+    net.connect(1, 2);
+    net.run_for(5_000);
+    assert_eq!(net.nodes[1].stats().stored_forwarded, 1);
+    let ttls: Vec<u8> = net
+        .trace
+        .iter()
+        .filter(|(f, t, _)| *f == 1 && *t == 2)
+        .filter_map(|(_, _, p)| frame_of(p))
+        .filter(|f| f.msg_type() == MessageType::Sos)
+        .map(|f| f.ttl)
+        .collect();
+    assert_eq!(ttls, vec![0]);
+    let late = late_events(&net.take_events(2));
+    assert_eq!(late.len(), 1);
+    assert!(late[0].1 >= 25 * 60);
+    assert!(sos_events(&net.take_events(3)).is_empty(), "one hop only");
+}
+
+#[test]
+fn cancel_after_late_display_is_reported_and_blocks_later_beacons() {
+    let mut net = Net::line(3, make(45));
+    net.run_for(1_000);
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(46));
+    let now = net.now().unix.0;
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 30 * 60, 1, sos_payload(7, 0)),
+        1,
+    );
+    assert_eq!(late_events(&net.take_events(1)).len(), 1);
+    // A fresh cancel: reported, relayed (it is fresh), and remembered.
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now, 2, cancel_payload(7)),
+        2,
+    );
+    net.run_for(2_000);
+    let ev = net.take_events(1);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        AppEvent::SosCancelled { incident_id, .. } if *incident_id == MessageId([7; 8])
+    )));
+    assert!(
+        net.take_events(2)
+            .iter()
+            .any(|e| matches!(e, AppEvent::SosCancelled { .. }))
+    );
+    // A later late beacon of the cancelled incident is not shown.
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 29 * 60, 3, sos_payload(7, 1)),
+        3,
+    );
+    assert!(sos_events(&net.take_events(1)).is_empty());
+    assert!(net.nodes[1].stored_sos(net.now()).is_empty());
+}
+
+#[test]
+fn cancel_removes_a_stored_sos_and_late_replays_of_it() {
+    let mut net = Net::new(3, make(47));
+    net.connect(0, 1);
+    net.run_for(1_000);
+    let now = net.now();
+    net.nodes[0].send_sos(now, sos_req()).unwrap();
+    net.record = true;
+    net.run_for(2_000);
+    let original = net
+        .trace
+        .iter()
+        .filter(|(f, t, _)| *f == 0 && *t == 1)
+        .find_map(|(_, _, p)| frame_of(p).filter(|f| f.msg_type() == MessageType::Sos))
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert_eq!(net.nodes[1].stored_sos(net.now()).len(), 1);
+    let now = net.now();
+    net.nodes[0]
+        .cancel_sos(now, CancelReason::RESOLVED)
+        .unwrap();
+    net.run_for(2_000);
+    assert!(net.nodes[1].stored_sos(net.now()).is_empty());
+    assert!(
+        net.take_events(1)
+            .iter()
+            .any(|e| matches!(e, AppEvent::SosCancelled { .. }))
+    );
+    // 35 min later (dedup entry expired): a replay of the original beacon,
+    // now late, is not shown, and a new link gets nothing.
+    net.disconnect(0, 1);
+    net.run_for(35 * 60_000);
+    inject(&mut net, 1, 0, &original, 9);
+    net.connect(1, 2);
+    net.run_for(5_000);
+    assert!(sos_events(&net.take_events(1)).is_empty());
+    assert!(sos_events(&net.take_events(2)).is_empty());
+}
+
+#[test]
+fn late_cancel_is_applied_but_not_relayed() {
+    let mut net = Net::line(3, make(48));
+    net.run_for(1_000);
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(49));
+    let now = net.now().unix.0;
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 30 * 60, 1, cancel_payload(8)),
+        1,
+    );
+    net.run_for(5_000);
+    assert!(
+        net.take_events(1)
+            .iter()
+            .any(|e| matches!(e, AppEvent::SosCancelled { .. }))
+    );
+    assert!(
+        net.take_events(2).is_empty()
+            || !net
+                .take_events(2)
+                .iter()
+                .any(|e| matches!(e, AppEvent::SosCancelled { .. }))
+    );
+    // The incident stays blocked at node 1.
+    inject(
+        &mut net,
+        1,
+        0,
+        &signed(&victim, now - 29 * 60, 2, sos_payload(8, 3)),
+        2,
+    );
+    assert!(sos_events(&net.take_events(1)).is_empty());
 }

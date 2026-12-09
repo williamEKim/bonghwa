@@ -55,7 +55,7 @@ S1-S19 are defined in `docs/PHASE1_DESIGN.md` section 6. Notes on how they are r
 | S10 | Key-churning STATUS flood next to three nodes for 10 min: SOS delivered, no duplicate deliveries, critical partition far from full | pass |
 | S11 | Two 5-cliques, bridge at 5 min: the active SOS crosses (store-and-forward), the cancelled one does not | pass |
 | S12 | Mixed write lengths including 20: delivered to at least 28 of 29; no reassembly bytes held after the run | pass |
-| S13 | Receiver clock offsets -30 .. +21 min: accepted iff -5 min <= offset <= +20 min | pass |
+| S13 | Receiver clock offsets -30 .. +61 min: shown iff -5 min <= offset <= +60 min (late, not relayed, above +20 min) | pass |
 | S14 | 100 nodes all in range, `max_links` 7: first-beacon delivery at least 0.99; SOS frames on air at most 2 per link direction | pass, numbers below |
 | S15 | Same seed twice: identical trace hash; another seed: different | pass |
 | S16 | Garbage source that reconnects every 5 s: SOS delivered; relays within the global budget | pass |

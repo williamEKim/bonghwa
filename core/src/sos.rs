@@ -2,7 +2,9 @@
 //! to links that appear later (`docs/PHASE1_DESIGN.md` section 5.5).
 //!
 //! Location data in stored beacons lives only in memory and only for the
-//! configured lifetime (30 minutes by default).
+//! configured lifetime (60 minutes by default, `MAX_SOS_RETENTION_MS` at
+//! most). Core never writes it anywhere; expired entries are dropped (the
+//! memory is freed, not overwritten).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -278,12 +280,6 @@ impl SosStore {
     /// True if the incident is marked cancelled.
     pub fn is_cancelled(&self, key: &SosKey) -> bool {
         matches!(self.map.get(key).map(|s| &s.state), Some(State::Cancelled))
-    }
-
-    /// Changes the entry lifetime (simulator experiments only).
-    #[cfg(feature = "sim")]
-    pub fn set_ttl(&mut self, ttl_ms: u64) {
-        self.ttl_ms = ttl_ms;
     }
 
     /// Removes entries at the end of their lifetime.
