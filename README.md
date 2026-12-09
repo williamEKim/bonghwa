@@ -2,7 +2,7 @@
 
 > Offline BLE mesh for emergency signals. Named after 봉화 (bonghwa), the signal-fire relay of Joseon-era Korea: each tower passes the message to the next.
 
-**한국어 요약:** 인터넷과 통신망이 끊겼을 때 블루투스(BLE)로 근처 기기를 탐지하고, SOS와 짧은 긴급 메시지를 멀티홉으로 중계하는 오픈소스 프레임워크입니다. 안전디딤돌 같은 재난 앱에 임베딩할 수 있는 라이브러리를 목표로 하고, 안 되면 독립 앱으로 만듭니다.
+**한국어 요약:** 인터넷과 통신망이 끊겼을 때 블루투스(BLE)로 근처 기기를 탐지하고, SOS와 짧은 긴급 메시지를 멀티홉으로 중계하는 오픈소스 프레임워크입니다. 안전디딤돌 같은 재난 앱에 임베딩할 수 있는 라이브러리를 목표로 하고, 안 되면 독립 앱으로 배포할 수 있도록 계획 중입니다.
 
 ## Status
 
