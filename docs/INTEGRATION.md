@@ -13,6 +13,7 @@ Rules for apps that embed Bonghwa. They follow from `docs/THREAT_MODEL.md`. This
 - Show STATUS text as untrusted, attributed to "a nearby device", with its age.
 - Show a received SOS as "reported by a nearby device", with the age of the beacon and the reported location accuracy. Do not label it "verified" or "confirmed", even when the signature is valid. A valid signature does not mean the emergency is real.
 - If an event carries `clock_suspect`, show that the sender's time may be wrong.
+- `first_hop` and `Node::peer_key` come from HELLO, which is not bound to the link before Phase 2 (`docs/THREAT_MODEL.md`, HELLO replay). They may be shown as hints ("probably a direct neighbor") but must not drive any trust, blocking, or safety decision.
 
 ## Acknowledgments
 

@@ -48,6 +48,10 @@ pub struct Config {
     pub hello_min_interval_ms: u64,
     /// Interval at which this node sends HELLO on each link.
     pub hello_interval_ms: u64,
+    /// Minimum time between two duplicate-link disconnects (two links that
+    /// announce the same key). Bounds how often a replayed HELLO can make
+    /// this node drop a link (`docs/THREAT_MODEL.md`, HELLO replay).
+    pub duplicate_link_cooldown_ms: u64,
     /// A link with no inbound traffic for this long is disconnected.
     pub peer_idle_timeout_ms: u64,
     /// Origination limit per sender key for SOS.
@@ -127,6 +131,7 @@ impl Default for Config {
             malformed_window_ms: 60_000,
             hello_min_interval_ms: 10_000,
             hello_interval_ms: 60_000,
+            duplicate_link_cooldown_ms: 60_000,
             peer_idle_timeout_ms: 180_000,
             origin_sos: Rate {
                 tokens: 1,

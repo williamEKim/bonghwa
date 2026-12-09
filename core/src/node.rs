@@ -224,6 +224,10 @@ pub struct NodeStats {
     pub key_rotations: u64,
     /// Stored SOS beacons sent to new links.
     pub stored_forwarded: u64,
+    /// Links closed because another link announced the same key.
+    pub duplicate_link_disconnects: u64,
+    /// HELLOs announcing a changed key, dropped by the per-link rekey limit.
+    pub hello_rekey_limited: u64,
 }
 
 /// Current sizes of bounded structures (for tests and fuzzing).
@@ -318,6 +322,7 @@ pub struct Node<R, V, S> {
     origin: KeyedLimiter<(KeyId, u8)>,
     relay_budget: TokenBucket,
     key_rotated_at: Instant,
+    last_duplicate_disconnect: Option<Instant>,
     incident: Option<Incident>,
     pending: BTreeMap<DedupKey, PendingRelay>,
     timers: BTreeSet<(Instant, DedupKey)>,
@@ -353,6 +358,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             origin: KeyedLimiter::new(config.origin_table_capacity),
             relay_budget: TokenBucket::new(config.relay_budget, now.mono),
             key_rotated_at: now.mono,
+            last_duplicate_disconnect: None,
             incident: None,
             pending: BTreeMap::new(),
             timers: BTreeSet::new(),
@@ -424,6 +430,18 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// The configuration.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Key id announced in the last accepted HELLO on `link`. Not
+    /// authenticated to the link until Phase 2: do not base security
+    /// decisions on it.
+    pub fn peer_key(&self, link: LinkId) -> Option<KeyId> {
+        self.peers.get(link).and_then(|p| p.hello_key)
+    }
+
+    /// Counters of one link.
+    pub fn peer_stats(&self, link: LinkId) -> Option<crate::peers::PeerStats> {
+        self.peers.get(link).map(|p| p.stats)
     }
 
     // ------------------------------------------------------------------
@@ -929,7 +947,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 let first = peer.hello_key.is_none();
                 peer.hello_key = Some(frame.sender_key_id);
                 peer.last_hello_rx = Some(now.mono);
-                self.check_duplicate_link(link, frame.sender_key_id);
+                self.check_duplicate_link(now, link, frame.sender_key_id);
                 if first {
                     self.forward_to_new_link(now, link, frame.sender_key_id);
                 }
@@ -953,9 +971,18 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// Two links to the same peer (both GATT roles connected): the node
     /// with the lower key id drops the link where it is peripheral; the
     /// other node does nothing, so exactly one link is closed.
-    fn check_duplicate_link(&mut self, link: LinkId, peer_key: KeyId) {
+    ///
+    /// The peer key comes from an unauthenticated-to-the-link HELLO, so a
+    /// replayed HELLO can trigger this (`docs/THREAT_MODEL.md`). At most one
+    /// such disconnect happens per `duplicate_link_cooldown_ms`.
+    fn check_duplicate_link(&mut self, now: Now, link: LinkId, peer_key: KeyId) {
         let my_key = self.key_id();
         if my_key >= peer_key {
+            return;
+        }
+        if self.last_duplicate_disconnect.is_some_and(|t| {
+            now.mono.saturating_millis_since(t) < self.config.duplicate_link_cooldown_ms
+        }) {
             return;
         }
         let same: Vec<(LinkId, LinkRole)> = self
@@ -968,6 +995,8 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             return;
         }
         if let Some((victim, _)) = same.iter().find(|(_, r)| *r == LinkRole::Peripheral) {
+            self.last_duplicate_disconnect = Some(now.mono);
+            bump(&mut self.stats.duplicate_link_disconnects);
             self.request_disconnect(*victim);
         }
     }

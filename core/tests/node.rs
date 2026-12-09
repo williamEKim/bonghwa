@@ -546,3 +546,74 @@ fn second_sos_while_active_is_refused() {
         Err(bonghwa_core::SendError::IncidentActive)
     );
 }
+
+/// A HELLO frame signed by `signer`, timestamped `now`.
+fn hello_frame(signer: &InsecureTestSigner, now: Now) -> Vec<u8> {
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 0,
+        message_id: MessageId([7; 8]),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: now.unix.0,
+        public_key: None,
+        payload: Payload::Hello(bonghwa_core::wire::Hello {
+            proto_min: 1,
+            proto_max: 1,
+            capabilities: 0,
+            max_frame_len: 315,
+            active_sos: 0,
+        }),
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+/// A stand-in key whose id is above `than` (so the node under test is the
+/// one that resolves duplicate links).
+fn key_above(than: KeyId, salt: u8) -> InsecureTestSigner {
+    (0u8..=255)
+        .map(|i| PublicKey([i ^ salt; 32]))
+        .find(|pk| KeyId::from_public_key(pk) > than)
+        .map(InsecureTestSigner::with_key)
+        .unwrap()
+}
+
+#[test]
+fn replayed_hello_duplicate_disconnects_respect_cooldown() {
+    let mut node = make(30)(0, now_at(0));
+    let attacker_view = key_above(node.key_id(), 0x5A);
+    let mut t = 1_000;
+    for l in 1..=3u64 {
+        node.link_up(now_at(t), LinkId(l), WRITE_LEN, LinkRole::Peripheral)
+            .unwrap();
+    }
+    let inject = |node: &mut TestNode, t: u64, l: u64, id: u8| {
+        let f = hello_frame(&attacker_view, now_at(t));
+        node.handle_pdu(now_at(t), LinkId(l), &pdu_of(&f, id));
+    };
+    let disconnects = |node: &mut TestNode| {
+        let mut v = Vec::new();
+        while let Some(a) = node.poll_action() {
+            if let bonghwa_core::Action::Disconnect(l) = a {
+                v.push(l);
+            }
+        }
+        v
+    };
+    // The same key on links 1 and 2: one disconnect.
+    inject(&mut node, t, 1, 1);
+    inject(&mut node, t, 2, 2);
+    let first = disconnects(&mut node);
+    assert_eq!(first.len(), 1);
+    node.link_down(now_at(t), first[0]);
+    // Link 3 announces the same key within the cooldown: no disconnect.
+    t += 20_000;
+    inject(&mut node, t, 3, 3);
+    assert!(disconnects(&mut node).is_empty());
+    assert_eq!(node.stats().duplicate_link_disconnects, 1);
+    // After the cooldown (and the HELLO spacing) the next one is allowed.
+    t += 41_000;
+    inject(&mut node, t, 3, 4);
+    assert_eq!(disconnects(&mut node).len(), 1);
+    assert_eq!(node.stats().duplicate_link_disconnects, 2);
+}

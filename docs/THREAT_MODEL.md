@@ -43,6 +43,7 @@ In Phase 1 there is no signature at all. Builds with the `unauthenticated` featu
 | **Suppression** (id squatting, TTL lowering, junk duplicates to trigger relay suppression) | Cache only after verification; duplicates count only if byte-identical; one TTL-upgrade re-relay per frame. | A relay can still drop frames silently; multiple paths are the only mitigation. |
 | **TTL inflation** | TTL clamped to the per-type maximum on receipt; at most 2 relays per frame per node. | None beyond bounded extra traffic. |
 | **Tracking via identifiers** | `sender_key_id` rotates every 15 min while idle (aligned with BLE address rotation) and at every app start. No identifiers in HELLO beyond the current key id. | The GATT service UUID marks a device as a Bonghwa user. During an active SOS the key is pinned for the whole incident and the sender is trackable, by design. Timing and RSSI correlation are not addressed. |
+| **HELLO replay** (A2 copies a neighbor's HELLO, still within the 20 min freshness window, and sends it on its own link to a victim node) | HELLO is accepted only inside the freshness window. Duplicate-link disconnects are limited to one per `duplicate_link_cooldown_ms` (60 s) per node. Key-change HELLOs are limited per link (`hello_rekey`, 1 per 30 s, burst 2) and charged to the link frame budget. **Full mitigation is Phase 2:** the Noise XX handshake binds the peer's key to the link, so a HELLO key that does not match the link's handshake key is rejected. | Until Phase 2 the key announced in HELLO is a claim, not a fact. Effects: (1) the victim node believes the attacker's link leads to the neighbor; SOS frames from that neighbor arriving on the attacker's link are flagged `first_hop` and answered with HEARD on the attacker's link (the real neighbor gets no false HEARD); (2) the victim node sees two links with the same key and, if its own key id is lower, closes the link where it is peripheral, which may be the genuine one: at most one such disconnect per cooldown; the platform reconnects; (3) stored SOS of the impersonated key are not forwarded on the attacker's link. |
 | **Parser attacks** (memory exhaustion, panics) | Bounded lengths everywhere, canonical decoding, one reassembly buffer per link, fuzz targets, no `unsafe`. | Platform BLE stacks are out of scope. |
 
 ## 5. SOS location on strangers' devices
@@ -60,6 +61,7 @@ In Phase 1 there is no signature at all. Builds with the `unauthenticated` featu
 - **R10:** The simulator models a unit disk radio without collisions, connection scheduling, or OS background throttling. Its results show that the relay logic is correct and bounded; they do not predict delivery rates or latency in the field.
 - Delivery when the iOS app has been force-quit by the user is not guaranteed (`docs/SPIKE0.md`).
 - iPhone-to-iPhone discovery with both apps in the background is unverified.
+- HELLO is not bound to the link before Phase 2 (section 4, HELLO replay). No security decision may depend on `peer_key` or `first_hop` until then; `docs/INTEGRATION.md` must say so.
 
 ## 7. Not defended
 
