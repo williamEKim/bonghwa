@@ -1,0 +1,53 @@
+# --- Rust ---
+target/
+**/*.rs.bk
+# Cargo.lock is intentionally committed (reproducible builds, fuzz targets)
+
+# Fuzzing artifacts
+fuzz/artifacts/
+fuzz/target/
+fuzz/corpus/*/
+!fuzz/corpus/.gitkeep
+
+# --- iOS / Xcode ---
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcarchive
+Pods/
+*.mobileprovision
+*.p12
+*.cer
+
+# --- Android / Gradle ---
+.gradle/
+local.properties
+*.apk
+*.aab
+captures/
+.cxx/
+*.jks
+*.keystore
+
+# --- IDEs ---
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# --- macOS ---
+.DS_Store
+
+# --- Secrets and keys (never commit) ---
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# --- Test logs and measurement data (may contain device IDs or locations) ---
+*.log
+logs/
+measurements/
+data/private/
