@@ -13,6 +13,8 @@ Rules for apps that embed Bonghwa. They follow from `docs/THREAT_MODEL.md`. This
 - Show STATUS text as untrusted, attributed to "a nearby device", with its age.
 - Show a received SOS as "reported by a nearby device", with the age of the beacon and the reported location accuracy. Do not label it "verified" or "confirmed", even when the signature is valid. A valid signature does not mean the emergency is real.
 - If an event carries `clock_suspect`, show that the sender's time may be wrong.
+- **Bound the list of received SOS the app shows and keeps.** Core does not keep a display list. It emits `SosReceived` for every new or newer beacon, including beacons the SOS store refused because a link's quota or the store was full. A key-churning sender can create a new "incident" per frame, up to the per-link critical frame budget (4 per second per link by default). Keep at most a fixed number of incidents (for example 64, the SOS store capacity), evict the oldest by last update, and group by `(sender, incident_id)`.
+- Poll events promptly. Core keeps at most `max_pending_events` (1024) events and drops the oldest when the app falls behind, so under a flood an unpolled genuine SOS event can be lost.
 - `first_hop` and `Node::peer_key` come from HELLO, which is not bound to the link before Phase 2 (`docs/THREAT_MODEL.md`, HELLO replay). They may be shown as hints ("probably a direct neighbor") but must not drive any trust, blocking, or safety decision.
 
 ## Acknowledgments
