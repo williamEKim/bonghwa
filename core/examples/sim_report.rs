@@ -181,7 +181,7 @@ fn s21() {
         SEEDS * 2
     );
     println!(
-        "| Spam path | Devices | X displayed genuine | X stored genuine (13 min) | L received (late link) | X dedup quota rejects | X store rejects | M relay budget drops |"
+        "| Spam path | Devices | X displayed genuine | X stored genuine (13 min) | L received (late link) | X dedup quota evictions | X store rejects | M relay budget drops |"
     );
     println!("|---|---|---|---|---|---|---|---|");
     for via_m in [true, false] {
@@ -219,7 +219,7 @@ fn s21() {
                 shown += u64::from(sim.received(2, id).is_some());
                 stored += u64::from(x.has_stored_sos(key, id));
                 late += u64::from(sim.received(3, id).is_some());
-                rejects += x.stats().quota_rejected;
+                rejects += x.dedup_stats().quota_evicted;
                 store_rejects += x.sos_store_stats().rejected;
                 drops += sim.node(1).unwrap().stats().relay_budget_dropped;
             }
@@ -380,6 +380,127 @@ fn s21m() {
     }
     println!();
 }
+
+// ---------------------------------------------------------------------
+// AMP: cost of frames whose dedup entries were evicted
+// ---------------------------------------------------------------------
+
+/// Verifications and relays summed over honest nodes, and node 0's
+/// verifications.
+fn work(sim: &Sim, n: usize) -> (u64, u64, u64) {
+    let (v, r) = (0..n)
+        .filter_map(|i| sim.node(i))
+        .map(|x| (x.stats().verifications, x.stats().relayed))
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    (v, r, sim.node(0).map_or(0, |x| x.stats().verifications))
+}
+
+/// Window name, admitted share, verifications, relays.
+type AmpRow = (String, Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn amp() {
+    for kind in [SpamKind::Sos, SpamKind::Status] {
+        amp_kind(kind);
+    }
+}
+
+fn amp_kind(kind: SpamKind) {
+    println!("### AMP ({kind:?}): re-processing of evicted dedup entries\n");
+    println!(
+        "Grid 4 x 4. A key-churning {kind:?} spammer next to node 0 sends 4 frames/s (the per-link critical budget for SOS; half the normal budget for STATUS) from 5 s to 5 min, so node 0's dedup slot for that link turns over every 32 s. A genuine SOS starts at node 15 at 60 s. A replayer next to node 0 captures the first {CAP} relayable frames it hears from node 0 (spam relayed by node 0, and genuine beacons) and replays all of them at 6 min and again at 7 min (inside the 20 min freshness window). Spam stops before the first replay, so the work in the minute after each replay is caused by it. Admitted: node 0 verifications per frame sent to it (the rest are dropped by the per-link frame budget before verification). Per admitted frame: verifications and relay transmissions summed over all 16 nodes (HELLO verifications included, about 3 per node per minute), divided by node 0's verifications. {MSEEDS} seeds, mean ± 95 % CI.\n"
+    );
+    println!(
+        "| Window | Admitted at node 0 | Verifications per admitted frame | Relays per admitted frame |"
+    );
+    println!("|---|---|---|---|");
+    let mut rows: Vec<AmpRow> = vec![
+        (
+            "fresh spam (5 s - 5 min)".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        (
+            "1st replay (6 min)".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        (
+            "2nd replay (7 min)".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    let mut genuine_redisplays = Vec::new();
+    for seed in 0..MSEEDS {
+        let seed = 30_000 + seed;
+        let n = 16;
+        let mut sim = Sim::new(SimParams::new(seed), n);
+        sim.apply_topology(&topology::grid(4, 4));
+        let mut s = Spammer::new(kind, true, 4, 1_000, adversary_rng(seed, 1));
+        s.start_ms = 5_000;
+        s.stop_ms = 5 * MIN;
+        let spam_frames = (5 * MIN - 5_000) / 1_000 * 4;
+        let a = sim.add_adversary(Box::new(s));
+        sim.in_range_at(a, 0, 0);
+        let sos_only = kind == SpamKind::Sos;
+        let mut r = Relayer::new(TtlMode::Keep, sos_only, false, vec![6 * MIN, 7 * MIN]);
+        r.capture_limit = CAP;
+        let b = sim.add_adversary(Box::new(r));
+        sim.in_range_at(b, 0, 0);
+        sim.at(60_000, Script::SendSos(15, sos_request()));
+        let mut marks = Vec::new();
+        for t in [
+            4_000,
+            5 * MIN + 30_000,
+            6 * MIN - 1,
+            7 * MIN - 1,
+            8 * MIN - 1,
+        ] {
+            sim.run_until(t);
+            marks.push(work(&sim, n));
+        }
+        for (k, row) in rows.iter_mut().enumerate() {
+            let (a, b) = if k == 0 {
+                (marks[0], marks[1])
+            } else {
+                (marks[k + 1], marks[k + 2])
+            };
+            let sent = if k == 0 {
+                spam_frames as f64
+            } else {
+                CAP as f64
+            };
+            let n0 = (b.2 - a.2) as f64;
+            row.1.push(n0 / sent);
+            row.2.push((b.0 - a.0) as f64 / n0.max(1.0));
+            row.3.push((b.1 - a.1) as f64 / n0.max(1.0));
+        }
+        let id = incident(&sim, 15);
+        genuine_redisplays.push(
+            (0..n)
+                .filter_map(|i| sim.received(i, id))
+                .map(|r| u64::from(r.events).saturating_sub(u64::from(r.max_seq) + 1))
+                .sum::<u64>() as f64,
+        );
+    }
+    for (name, adm, v, r) in rows {
+        println!(
+            "| {name} | {} | {} | {} |",
+            fmt_ci(&adm),
+            fmt_ci(&v),
+            fmt_ci(&r)
+        );
+    }
+    println!(
+        "\nGenuine SOS re-displays (events beyond one per beacon, all nodes, per run): {}\n",
+        fmt_ci(&genuine_redisplays)
+    );
+}
+
+const CAP: usize = 200;
 
 // ---------------------------------------------------------------------
 // S22: Q16 options
@@ -613,6 +734,9 @@ fn main() {
     }
     if is("s21") {
         s21();
+    }
+    if is("amp") {
+        amp();
     }
     if is("s21m") {
         s21m();

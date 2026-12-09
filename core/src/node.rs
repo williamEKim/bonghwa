@@ -203,8 +203,6 @@ pub struct NodeStats {
     pub stale: u64,
     /// Dropped by per-key origination limits.
     pub origin_limited: u64,
-    /// Dropped by per-link dedup quota.
-    pub quota_rejected: u64,
     /// ACKs referencing an ACK.
     pub ack_of_ack: u64,
     /// SOS beacons older than the stored one, or of a cancelled incident.
@@ -822,10 +820,6 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         };
         match self.dedup.insert(now.mono, key, part, entry) {
             Ok(()) => bump(&mut self.stats.accepted),
-            Err(InsertError::Quota) => {
-                bump(&mut self.stats.quota_rejected);
-                return;
-            }
             Err(InsertError::Duplicate) => return,
         }
 

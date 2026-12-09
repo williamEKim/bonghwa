@@ -38,7 +38,7 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `freshness_past_s` | `1200` | s | No basis; estimate. Must cover multi-hop and store-and-forward delay plus clock skew; 20 min chosen in the design (5.3). Directly limits how late a rescuer can receive an SOS (Q16). | `core/src/config.rs` | S13, S19, S22 |
 | `freshness_future_s` | `300` | s | No basis; estimate. Covers clock skew only. | `core/src/config.rs` | S13 |
 | `clock_suspect_future_s` | `60` | s | No basis; estimate. | `core/src/config.rs` | S13 |
-| `link_quota_percent` | `25` | % | No basis; estimate. With 25 %, at least four links must collude to fill a structure. | `core/src/config.rs` | S17, S21 |
+| `link_quota_percent` | `25` | % | No basis; estimate. With 25 %, at least four links must collude to fill a structure. In the dedup cache a link at its share evicts its own oldest entry (never refused); in the SOS store a link at its share is refused. | `core/src/config.rs` | S17, S21 |
 | `sos_store_capacity` | `64` | incidents | No basis; estimate. | `core/src/config.rs` | S11, S19, S21, S22 |
 | `sos_store_ttl_ms` | `1800000` | ms | Derived: must not exceed `dedup_ttl_ms` (threat model promise of at most 30 min). | `core/src/config.rs` | S19, S22 |
 | `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst so a new link is not rate-limited by its own store-and-forward. | `core/src/config.rs` | S11, S21 |
