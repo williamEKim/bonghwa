@@ -324,13 +324,15 @@ fn s17m() {
 fn s21m() {
     println!("### S21m: store-filling spammer, multi-seed\n");
     println!(
-        "As S21 (line V(0) - M(1) - X(2); key-churn SOS spam devices at 2/s each from 5 s; V sends at 10 min and dies 70 s later; late node L links to X at 12 min; read at 13 min). {MSEEDS} seeds; rates with Wilson 95 % intervals. Verify X: signature verifications at X. Re-displays: extra `SosReceived` events per run over all nodes.\n"
+        "As S21 (line V(0) - M(1) - X(2); key-churn SOS spam devices at 2/s each from 5 s; V sends at 10 min and dies 70 s later; late node L links to X at 12 min; read at 13 min). \"own link + M\": every spam device is in range of both M and X. {MSEEDS} seeds; rates with Wilson 95 % intervals. Verify X: signature verifications at X. Re-displays: extra `SosReceived` events per run over all nodes.\n"
     );
     println!(
         "| Spam path | Devices | X displayed genuine | X stored genuine | L received | Verify X | X relayed | Re-displays | Sends >2 | Worst sends |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|");
-    for via_m in [true, false] {
+    // 0: via M, 1: own link, 2: own link and M (each device has two links,
+    // so its spam reaches X over two links and counts as confirmed).
+    for path in [0u8, 1, 2] {
         for devices in [1usize, 4, 5] {
             let (mut shown, mut stored, mut late) = (0, 0, 0);
             let (mut ver, mut rel, mut redisp, mut over) =
@@ -346,7 +348,12 @@ fn s21m() {
                         Spammer::new(SpamKind::Sos, true, 1, 500, adversary_rng(seed, d as u64));
                     s.start_ms = 5_000;
                     let a = sim.add_adversary(Box::new(s));
-                    sim.in_range_at(a, if via_m { 1 } else { 2 }, 0);
+                    if path != 1 {
+                        sim.in_range_at(a, 1, 0);
+                    }
+                    if path != 0 {
+                        sim.in_range_at(a, 2, 0);
+                    }
                 }
                 sim.at(10 * MIN, Script::SendSos(0, sos_request()));
                 sim.at(10 * MIN + 70_000, Script::Kill(0));
@@ -367,7 +374,7 @@ fn s21m() {
             }
             println!(
                 "| {} | {devices} | {} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {worst} |",
-                if via_m { "via M" } else { "own link" },
+                ["via M", "own link", "own link + M"][usize::from(path)],
                 fmt_rate(shown, MSEEDS),
                 fmt_rate(stored, MSEEDS),
                 fmt_rate(late, MSEEDS),

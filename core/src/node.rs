@@ -739,8 +739,18 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         let prio = priority(&frame.payload);
 
         // Duplicate path: lookup only, never insert.
-        if self.dedup.get(&key).is_some() {
+        if let Some(e) = self.dedup.get(&key) {
+            let identical = e.digest == dg;
             self.handle_duplicate(now, slot, key, dg, eff_ttl, bytes, prio);
+            if identical && let Payload::Sos(sos) = &frame.payload {
+                // Counts toward "confirmed by several links" for
+                // store-and-forward selection.
+                let skey = SosKey {
+                    sender: frame.sender_key_id,
+                    incident: sos.incident_id,
+                };
+                self.sos.note_link(&skey, slot);
+            }
             return;
         }
 

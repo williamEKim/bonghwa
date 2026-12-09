@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::dedup::{Digest, MAX_SLOTS};
+use crate::dedup::{Digest, MAX_SLOTS, slot_bit};
 use crate::ids::{IncidentId, KeyId};
 use crate::time::Instant;
 
@@ -46,6 +46,35 @@ struct Slot {
     state: State,
     stored_at: Instant,
     source_slot: Option<u8>,
+    /// Links that are up and delivered a beacon of this incident.
+    links: u16,
+    /// Distinct links that ever delivered a beacon of this incident
+    /// (saturating; not reduced when a link goes down).
+    link_count: u8,
+}
+
+impl Slot {
+    fn new(state: State, now: Instant, slot: Option<u8>) -> Self {
+        let mut s = Self {
+            state,
+            stored_at: now,
+            source_slot: slot,
+            links: 0,
+            link_count: 0,
+        };
+        s.note(slot);
+        s
+    }
+
+    fn note(&mut self, slot: Option<u8>) {
+        let Some(bit) = slot.map(slot_bit) else {
+            return;
+        };
+        if bit != 0 && self.links & bit == 0 {
+            self.links |= bit;
+            self.link_count = self.link_count.saturating_add(1);
+        }
+    }
 }
 
 /// What [`SosStore::peek`] says about a new beacon.
@@ -191,7 +220,11 @@ impl SosStore {
         slot: Option<u8>,
     ) -> Offer {
         self.expire(now);
-        match self.peek(&key, beacon.seq) {
+        let peek = self.peek(&key, beacon.seq);
+        if let Some(existing) = self.map.get_mut(&key) {
+            existing.note(slot);
+        }
+        match peek {
             Peek::Cancelled => return Offer::Cancelled,
             Peek::Superseded => return Offer::Superseded,
             Peek::Accept => {}
@@ -205,14 +238,8 @@ impl SosStore {
             self.stats.rejected += 1;
             return Offer::Rejected;
         }
-        self.map.insert(
-            key,
-            Slot {
-                state: State::Active(beacon),
-                stored_at: now,
-                source_slot: slot,
-            },
-        );
+        self.map
+            .insert(key, Slot::new(State::Active(beacon), now, slot));
         Offer::New
     }
 
@@ -228,18 +255,19 @@ impl SosStore {
             return was_active;
         }
         if self.make_room(slot) {
-            self.map.insert(
-                key,
-                Slot {
-                    state: State::Cancelled,
-                    stored_at: now,
-                    source_slot: slot,
-                },
-            );
+            self.map.insert(key, Slot::new(State::Cancelled, now, slot));
         } else {
             self.stats.rejected += 1;
         }
         false
+    }
+
+    /// Records that a byte-identical copy of a stored beacon arrived on
+    /// `slot` (a duplicate the dedup cache absorbed).
+    pub fn note_link(&mut self, key: &SosKey, slot: u8) {
+        if let Some(s) = self.map.get_mut(key) {
+            s.note(Some(slot));
+        }
     }
 
     /// True if an active beacon of the incident is stored.
@@ -277,7 +305,14 @@ impl SosStore {
 
     /// Active beacons to send to a new link: timestamp within `past_s` of
     /// `now_unix`, effective TTL above 0, not sent by `exclude` (the new
-    /// peer's own key). Newest first, at most `limit`.
+    /// peer's own key), never cancelled incidents. At most `limit`.
+    ///
+    /// Order (`docs/THREAT_MODEL.md`, store-and-forward crowding):
+    /// 1. incidents that arrived over at least two distinct links first;
+    /// 2. within that tier, alternate between the links the incidents
+    ///    first arrived on (detached incidents form one more group), so one
+    ///    link cannot fill the list;
+    /// 3. within a link, newest timestamp first.
     pub fn forwardable(
         &self,
         now_unix: u32,
@@ -285,32 +320,60 @@ impl SosStore {
         exclude: Option<KeyId>,
         limit: usize,
     ) -> Vec<StoredBeacon> {
-        let mut out: Vec<(&SosKey, &StoredBeacon)> = self
-            .map
-            .iter()
-            .filter_map(|(k, s)| match &s.state {
-                State::Active(b) => Some((k, b)),
-                State::Cancelled => None,
-            })
-            .filter(|(k, b)| {
-                Some(k.sender) != exclude
-                    && b.ttl > 0
-                    && b.timestamp.saturating_add(past_s) >= now_unix
-            })
-            .collect();
-        out.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(b.0)));
-        out.into_iter()
-            .take(limit)
-            .map(|(_, b)| b.clone())
-            .collect()
+        // tier -> group -> beacons (newest first after sorting)
+        let mut tiers: [BTreeMap<usize, Vec<(&SosKey, &StoredBeacon)>>; 2] =
+            [BTreeMap::new(), BTreeMap::new()];
+        for (k, s) in &self.map {
+            let State::Active(b) = &s.state else {
+                continue;
+            };
+            if Some(k.sender) == exclude
+                || b.ttl == 0
+                || b.timestamp.saturating_add(past_s) < now_unix
+            {
+                continue;
+            }
+            let tier = usize::from(s.link_count < 2);
+            if let Some(t) = tiers.get_mut(tier) {
+                t.entry(group(s.source_slot)).or_default().push((k, b));
+            }
+        }
+        let mut out = Vec::new();
+        for tier in tiers {
+            let mut groups: Vec<std::vec::IntoIter<(&SosKey, &StoredBeacon)>> = tier
+                .into_values()
+                .map(|mut v| {
+                    v.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(b.0)));
+                    v.into_iter()
+                })
+                .collect();
+            loop {
+                let mut progressed = false;
+                for g in &mut groups {
+                    if out.len() >= limit {
+                        return out;
+                    }
+                    if let Some((_, b)) = g.next() {
+                        out.push(b.clone());
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Detaches entries from a slot whose link went down.
     pub fn forget_slot(&mut self, slot: u8) {
+        let bit = slot_bit(slot);
         for s in self.map.values_mut() {
             if s.source_slot == Some(slot) {
                 s.source_slot = None;
             }
+            s.links &= !bit;
         }
     }
 
@@ -432,6 +495,46 @@ mod tests {
         assert_eq!(s.offer(t(5), key(6), beacon(0, 1, 1), Some(2)), Offer::New);
         assert_eq!(s.peek(&key(1), 0), Peek::Accept); // key 1 evicted
         assert_eq!(s.stats().evicted, 1);
+    }
+
+    #[test]
+    fn forwardable_alternates_links_and_prefers_confirmed() {
+        let mut s = SosStore::new(64, 1_000_000, 100);
+        // Link 0 floods ten newer incidents; link 1 has one older incident.
+        for n in 0..10u8 {
+            s.offer(
+                t(0),
+                key(10 + n),
+                beacon(0, 2_000 + u32::from(n), n),
+                Some(0),
+            );
+        }
+        s.offer(t(0), key(1), beacon(0, 1_000, 1), Some(1));
+        let f = s.forwardable(2_100, 1_200, None, 2);
+        let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
+        assert_eq!(ts, vec![2_009, 1_000], "one per link before newest-first");
+        // An incident also heard on a second link goes first.
+        s.offer(t(1), key(12), beacon(0, 2_002, 2), Some(3));
+        let f = s.forwardable(2_100, 1_200, None, 3);
+        let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
+        assert_eq!(ts, vec![2_002, 2_009, 1_000]);
+        // A duplicate noted on another link counts the same way.
+        s.note_link(&key(1), 4);
+        let f = s.forwardable(2_100, 1_200, None, 3);
+        let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
+        assert_eq!(ts, vec![2_002, 1_000, 2_009]);
+        // Cancelled incidents are never offered, even if confirmed.
+        s.cancel(t(2), key(12), Some(0));
+        s.cancel(t(2), key(1), Some(1));
+        let f = s.forwardable(2_100, 1_200, None, 64);
+        assert_eq!(f.len(), 9);
+        assert!(
+            f.iter()
+                .all(|b| b.timestamp != 2_002 && b.timestamp != 1_000)
+        );
+        // Link-down keeps the confirmation count; the incident is detached.
+        s.forget_slot(0);
+        assert_eq!(s.forwardable(2_100, 1_200, None, 64).len(), 9);
     }
 
     #[test]
