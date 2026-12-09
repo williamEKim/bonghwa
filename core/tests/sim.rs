@@ -292,7 +292,8 @@ fn s12_mixed_mtu() {
 
 #[test]
 fn s13_clock_skew_matches_freshness_policy() {
-    // Receiver wall clock offset R: accept iff -300 s <= R <= 1200 s.
+    // Receiver wall clock offset R: shown iff -300 s <= R <= 3600 s (the
+    // display window); above 1200 s it is shown as late and not relayed.
     for (r, want) in [
         (-30 * 60, false),
         (-6 * 60, false),
@@ -300,7 +301,9 @@ fn s13_clock_skew_matches_freshness_policy() {
         (0, true),
         (10 * 60, true),
         (20 * 60, true),
-        (21 * 60, false),
+        (21 * 60, true),
+        (60 * 60, true),
+        (61 * 60, false),
     ] {
         let mut sim = Sim::new(SimParams::new(13), 2);
         sim.set_wall_offset(1, r);

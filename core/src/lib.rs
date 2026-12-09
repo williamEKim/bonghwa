@@ -9,7 +9,8 @@
 //! - [`wire`]: link PDU and frame codecs, canonical and bounds-checked.
 //! - [`frag`]: fragmentation into link PDUs and per-link reassembly.
 //! - [`node`]: the receive pipeline, relay decisions, own messages, timers.
-//! - [`dedup`], [`ratelimit`], [`queue`], [`sos`], [`relay`], [`peers`]:
+//! - [`dedup`], [`ratelimit`], [`queue`], [`sos`], [`relay`], [`peers`],
+//!   [`events`]:
 //!   the bounded state and policy the node is built from.
 //!
 //! Bonghwa does not replace 119 or any official emergency service, and it has
@@ -21,6 +22,7 @@ pub mod auth;
 pub mod config;
 pub mod dedup;
 pub mod error;
+pub mod events;
 pub mod frag;
 pub mod ids;
 pub mod limits;
@@ -39,12 +41,11 @@ pub mod wire;
 pub use auth::{SignError, Signer, Verdict, Verifier};
 pub use config::{Config, ConfigError, Rate};
 pub use error::{DecodeError, EncodeError, FragError, ReassemblyError};
+pub use events::DroppedEvents;
 pub use ids::{IncidentId, KeyId, MessageId, PublicKey};
-#[cfg(feature = "sim")]
-pub use node::LateSos;
 pub use node::{
     Action, AppEvent, Node, NodeError, NodeStats, SendError, Sizes, SosRef, SosRequest,
-    StatusRequest,
+    StatusRequest, StoredSos,
 };
 pub use peers::{LinkId, LinkRejected, LinkRole};
 pub use rng::RandomSource;

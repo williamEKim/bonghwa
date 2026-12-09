@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use bonghwa_core::config::{Config, Rate};
+use bonghwa_core::config::{Config, MAX_SOS_RETENTION_MS, Rate};
 use bonghwa_core::dedup::MAX_SLOTS;
 use bonghwa_core::limits::{
     MAX_FRAGMENTS, MAX_FRAME_LEN, MAX_LINK_WRITE_LEN, MAX_PAYLOAD_LEN, MAX_TEXT_LEN,
     MIN_LINK_WRITE_LEN, REASSEMBLY_TIMEOUT_MS,
 };
+use bonghwa_core::peers::MAX_LINKS_PER_KEY;
 use bonghwa_core::relay::{MAX_RELAYS_PER_FRAME, MAX_TTL_CRITICAL, MAX_TTL_STATUS};
 
 const DOC: &str = include_str!("../../docs/PARAMETERS.md");
@@ -68,7 +69,6 @@ fn config_value(c: &Config, field: &str) -> String {
         "malformed_window_ms" => c.malformed_window_ms.to_string(),
         "hello_min_interval_ms" => c.hello_min_interval_ms.to_string(),
         "hello_interval_ms" => c.hello_interval_ms.to_string(),
-        "duplicate_link_cooldown_ms" => c.duplicate_link_cooldown_ms.to_string(),
         "peer_idle_timeout_ms" => c.peer_idle_timeout_ms.to_string(),
         "origin_sos" => rate(c.origin_sos),
         "origin_cancel" => rate(c.origin_cancel),
@@ -84,6 +84,7 @@ fn config_value(c: &Config, field: &str) -> String {
         "link_quota_percent" => c.link_quota_percent.to_string(),
         "sos_store_capacity" => c.sos_store_capacity.to_string(),
         "sos_store_ttl_ms" => c.sos_store_ttl_ms.to_string(),
+        "sos_display_window_s" => c.sos_display_window_s.to_string(),
         "sos_forward_per_link" => c.sos_forward_per_link.to_string(),
         "jitter_critical_ms" => range(c.jitter_critical_ms),
         "jitter_other_ms" => range(c.jitter_other_ms),
@@ -144,6 +145,16 @@ fn constants() -> Vec<(&'static str, String, &'static str)> {
             "core/src/limits.rs",
         ),
         ("MAX_SLOTS", MAX_SLOTS.to_string(), "core/src/dedup.rs"),
+        (
+            "MAX_SOS_RETENTION_MS",
+            MAX_SOS_RETENTION_MS.to_string(),
+            "core/src/config.rs",
+        ),
+        (
+            "MAX_LINKS_PER_KEY",
+            MAX_LINKS_PER_KEY.to_string(),
+            "core/src/peers.rs",
+        ),
         (
             "MAX_TTL_CRITICAL",
             MAX_TTL_CRITICAL.to_string(),

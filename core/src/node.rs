@@ -13,10 +13,11 @@ use crate::auth::{SignError, Signer, Verdict, Verifier};
 use crate::config::{Config, ConfigError, Rate};
 use crate::dedup::{DedupCache, DedupKey, Digest, Entry, InsertError, Partition, slot_bit};
 use crate::error::EncodeError;
+use crate::events::{DroppedEvents, EventQueue};
 use crate::frag::Push;
 use crate::ids::{IncidentId, KeyId, MessageId};
 use crate::limits::MAX_FRAME_LEN;
-use crate::peers::{LinkId, LinkRejected, LinkRole, PeerTable};
+use crate::peers::{LinkId, LinkRejected, LinkRole, MAX_LINKS_PER_KEY, PeerTable};
 use crate::queue::{Priority, may_displace};
 use crate::ratelimit::{KeyedLimiter, TokenBucket};
 use crate::relay::{
@@ -24,7 +25,7 @@ use crate::relay::{
     partition, priority,
 };
 use crate::rng::{RandomSource, random_in, random_nonzero_id};
-use crate::sos::{Offer, SosKey, SosStore, StoredBeacon};
+use crate::sos::{Offer, Peek, SosKey, SosStore, StoredBeacon};
 use crate::time::{Instant, Now};
 use crate::wire::{
     Ack, AckKind, CancelReason, FLAG_ACK_REQUESTED, Frame, Hello, Location, MessageType, Payload,
@@ -36,7 +37,7 @@ use crate::wire::{
 pub enum Action {
     /// Frames are waiting on this link; call `poll_transmit` for it.
     LinkReady(LinkId),
-    /// Close this link (misbehaving, idle, or duplicate).
+    /// Close this link (misbehaving, idle, or a third link with one key).
     Disconnect(LinkId),
 }
 
@@ -64,6 +65,10 @@ pub enum AppEvent {
         link: LinkId,
         /// The sender is the directly connected peer.
         first_hop: bool,
+        /// Older than `freshness_past_s` but within `sos_display_window_s`:
+        /// shown as "signal from N minutes ago", never relayed or stored by
+        /// this node (`docs/INTEGRATION.md`).
+        late: bool,
     },
     /// A verified cancel removed an incident (authenticated builds only).
     SosCancelled {
@@ -112,11 +117,36 @@ pub enum AppEvent {
         /// Link it arrived on.
         link: LinkId,
     },
-    /// The number of links changed.
+    /// The number of links changed. Only the latest is kept while unpolled.
     PeersChanged {
         /// Links now up.
         count: usize,
     },
+    /// The application did not poll in time and `count` events were
+    /// dropped since the last such marker (STATUS and ACK first, SOS and
+    /// SOS_CANCEL last). Resynchronize the SOS list from
+    /// [`Node::stored_sos`] (`docs/INTEGRATION.md`). At most one marker is
+    /// pending; it is not counted against `max_pending_events`.
+    EventsDropped {
+        /// Events dropped.
+        count: u64,
+    },
+}
+
+/// An SOS this node holds, for rebuilding the application's SOS list
+/// (after `AppEvent::EventsDropped` or an app restart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredSos {
+    /// Sender key id.
+    pub sender: KeyId,
+    /// Incident id.
+    pub incident_id: IncidentId,
+    /// Latest beacon contents.
+    pub sos: Sos,
+    /// Sender timestamp of that beacon.
+    pub timestamp: u32,
+    /// Seconds between the timestamp and the local wall clock.
+    pub age_s: u32,
 }
 
 /// Contents of an SOS to send.
@@ -195,18 +225,20 @@ pub struct NodeStats {
     pub duplicates: u64,
     /// Different frames reusing a seen `(sender_key_id, message_id)`.
     pub id_conflicts: u64,
+    /// Signature verifications performed (valid or not).
+    pub verifications: u64,
     /// Failed verification.
     pub invalid_signature: u64,
     /// Outside the freshness window.
     pub stale: u64,
     /// Dropped by per-key origination limits.
     pub origin_limited: u64,
-    /// Dropped by per-link dedup quota.
-    pub quota_rejected: u64,
     /// ACKs referencing an ACK.
     pub ack_of_ack: u64,
     /// SOS beacons older than the stored one, or of a cancelled incident.
     pub superseded: u64,
+    /// SOS older than the relay window shown as late (never relayed).
+    pub late_shown: u64,
     /// Frames that passed every check and entered the dedup cache.
     pub accepted: u64,
     /// Relays scheduled (first relays and TTL upgrades).
@@ -221,7 +253,8 @@ pub struct NodeStats {
     pub upgrades: u64,
     /// Frames dropped from or refused by full queues.
     pub queue_dropped: u64,
-    /// Events dropped because the application did not poll.
+    /// Events dropped because the application did not poll (all classes;
+    /// see [`Node::dropped_events`]).
     pub events_dropped: u64,
     /// Calls whose monotonic time went backwards.
     pub clock_regressions: u64,
@@ -229,8 +262,9 @@ pub struct NodeStats {
     pub key_rotations: u64,
     /// Stored SOS beacons sent to new links.
     pub stored_forwarded: u64,
-    /// Links closed because another link announced the same key.
-    pub duplicate_link_disconnects: u64,
+    /// Links refused because `MAX_LINKS_PER_KEY` other links already
+    /// announce the same key.
+    pub duplicate_key_rejected: u64,
     /// HELLOs announcing a changed key, dropped by the per-link rekey limit.
     pub hello_rekey_limited: u64,
 }
@@ -301,33 +335,6 @@ struct Own {
     partition: Option<Partition>,
 }
 
-/// Q16 experiment: how an SOS older than `freshness_past_s` is treated.
-/// Simulator only; not part of the shipped configuration and not a
-/// decision (`docs/SIMULATOR.md`, S22).
-#[cfg(feature = "sim")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LateSos {
-    /// v1 behavior: rejected as stale.
-    Off,
-    /// Option (B): accept an SOS up to `window_s` old if its `sos_seq` is
-    /// higher than the highest seen for its `(sender, incident)`. The table
-    /// holds at most `capacity` incidents (oldest evicted) for `window_s`
-    /// plus `freshness_future_s`. Accepted late SOS are stored and relayed.
-    SeqTable {
-        /// Oldest accepted SOS timestamp, seconds before the local clock.
-        window_s: u32,
-        /// Incidents remembered.
-        capacity: usize,
-    },
-    /// Option (C): an SOS up to `window_s` old is shown but never relayed
-    /// or stored. Stored beacons older than `freshness_past_s` are handed to
-    /// a new link with TTL 0 (one hop, display only).
-    DisplayOnly {
-        /// Oldest shown SOS timestamp, seconds before the local clock.
-        window_s: u32,
-    },
-}
-
 fn with_ttl(bytes: &[u8], ttl: u8) -> Arc<[u8]> {
     let mut v = bytes.to_vec();
     if let Some(b) = v.get_mut(TTL_OFFSET) {
@@ -374,18 +381,12 @@ pub struct Node<R, V, S> {
     origin: KeyedLimiter<(KeyId, u8)>,
     relay_budget: TokenBucket,
     key_rotated_at: Instant,
-    last_duplicate_disconnect: Option<Instant>,
     incident: Option<Incident>,
     pending: BTreeMap<DedupKey, PendingRelay>,
     timers: BTreeSet<(Instant, DedupKey)>,
     actions: VecDeque<Action>,
-    events: VecDeque<AppEvent>,
+    events: EventQueue,
     stats: NodeStats,
-    #[cfg(feature = "sim")]
-    late: LateSos,
-    /// `(sender, incident)` -> (highest `sos_seq`, last update), option (B).
-    #[cfg(feature = "sim")]
-    seq_table: BTreeMap<SosKey, (u16, Instant)>,
 }
 
 impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
@@ -409,23 +410,18 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             ),
             sos: SosStore::new(
                 config.sos_store_capacity,
-                config.sos_store_ttl_ms,
+                config.effective_sos_store_ttl_ms(),
                 config.link_quota_percent,
             ),
             origin: KeyedLimiter::new(config.origin_table_capacity),
             relay_budget: TokenBucket::new(config.relay_budget, now.mono),
             key_rotated_at: now.mono,
-            last_duplicate_disconnect: None,
             incident: None,
             pending: BTreeMap::new(),
             timers: BTreeSet::new(),
             actions: VecDeque::new(),
-            events: VecDeque::new(),
+            events: EventQueue::new(config.max_pending_events),
             stats: NodeStats::default(),
-            #[cfg(feature = "sim")]
-            late: LateSos::Off,
-            #[cfg(feature = "sim")]
-            seq_table: BTreeMap::new(),
             config,
             rng,
             verifier,
@@ -434,7 +430,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         };
         node.signer.rotate(&mut node.rng).map_err(NodeError::Sign)?;
         if cfg!(feature = "unauthenticated") || !node.verifier.authenticates() {
-            node.events.push_back(AppEvent::InsecureBuild);
+            node.events.push(AppEvent::InsecureBuild);
         }
         Ok(node)
     }
@@ -455,7 +451,15 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
 
     /// Counters.
     pub fn stats(&self) -> NodeStats {
-        self.stats
+        NodeStats {
+            events_dropped: self.events.dropped().total(),
+            ..self.stats
+        }
+    }
+
+    /// Events dropped because the application did not poll, per class.
+    pub fn dropped_events(&self) -> DroppedEvents {
+        self.events.dropped()
     }
 
     /// Dedup counters.
@@ -467,6 +471,29 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// will be offered to new links).
     pub fn has_stored_sos(&self, sender: KeyId, incident: IncidentId) -> bool {
         self.sos.has_active(&SosKey { sender, incident })
+    }
+
+    /// Active SOS incidents held in memory (cancelled ones excluded), for
+    /// rebuilding the application's SOS list. Only beacons this node stored
+    /// are listed.
+    pub fn stored_sos(&self, now: Now) -> Vec<StoredSos> {
+        self.sos
+            .active(now.unix.0, self.display_window_s())
+            .into_iter()
+            .filter_map(|(k, b)| {
+                let frame = Frame::decode(&b.frame).ok()?;
+                let Payload::Sos(sos) = frame.payload else {
+                    return None;
+                };
+                Some(StoredSos {
+                    sender: k.sender,
+                    incident_id: k.incident,
+                    sos,
+                    timestamp: b.timestamp,
+                    age_s: now.unix.0.saturating_sub(b.timestamp),
+                })
+            })
+            .collect()
     }
 
     /// SOS store counters.
@@ -535,11 +562,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     }
 
     fn push_event(&mut self, e: AppEvent) {
-        if self.events.len() >= self.config.max_pending_events {
-            self.events.pop_front();
-            bump(&mut self.stats.events_dropped);
-        }
-        self.events.push_back(e);
+        self.events.push(e);
     }
 
     fn push_action(&mut self, a: Action) {
@@ -568,7 +591,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
 
     /// Next application event.
     pub fn poll_event(&mut self) -> Option<AppEvent> {
-        self.events.pop_front()
+        self.events.pop()
     }
 
     /// Writes the next PDU for `link` into `buf` and returns its length.
@@ -740,11 +763,22 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         let prio = priority(&frame.payload);
 
         // Duplicate path: lookup only, never insert.
-        if self.dedup.get(&key).is_some() {
+        if let Some(e) = self.dedup.get(&key) {
+            let identical = e.digest == dg;
             self.handle_duplicate(now, slot, key, dg, eff_ttl, bytes, prio);
+            if identical && let Payload::Sos(sos) = &frame.payload {
+                // Counts toward "confirmed by several links" for
+                // store-and-forward selection.
+                let skey = SosKey {
+                    sender: frame.sender_key_id,
+                    incident: sos.incident_id,
+                };
+                self.sos.note_link(&skey, slot);
+            }
             return;
         }
 
+        bump(&mut self.stats.verifications);
         if self.verifier.verify(&frame, &region) == Verdict::Invalid {
             if let Some(p) = self.peers.get_mut(link) {
                 bump(&mut p.stats.invalid_signature);
@@ -753,31 +787,20 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             return;
         }
 
-        #[allow(unused_mut, unused_variables, reason = "only the sim build uses it")]
-        let mut late = false;
-        let clock_suspect = match freshness(
+        let (clock_suspect, late) = match freshness(
             frame.timestamp,
             now.unix.0,
             self.config.freshness_past_s,
             self.config.freshness_future_s,
             self.config.clock_suspect_future_s,
         ) {
-            Freshness::Fresh { clock_suspect } => clock_suspect,
-            #[cfg(feature = "sim")]
-            Freshness::TooOld if self.late_window_admits(&frame, now) => {
-                late = true;
-                false
-            }
+            Freshness::Fresh { clock_suspect } => (clock_suspect, false),
+            Freshness::TooOld if self.within_display_window(&frame, now) => (false, true),
             Freshness::TooOld | Freshness::TooNew => {
                 bump(&mut self.stats.stale);
                 return;
             }
         };
-        #[cfg(feature = "sim")]
-        if self.seq_table_rejects(&frame, now, late) {
-            bump(&mut self.stats.stale);
-            return;
-        }
 
         if let Payload::Ack(a) = &frame.payload {
             let referenced = DedupKey {
@@ -820,28 +843,11 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         };
         match self.dedup.insert(now.mono, key, part, entry) {
             Ok(()) => bump(&mut self.stats.accepted),
-            Err(InsertError::Quota) => {
-                bump(&mut self.stats.quota_rejected);
-                return;
-            }
             Err(InsertError::Duplicate) => return,
         }
 
-        #[cfg(feature = "sim")]
-        if late && matches!(self.late, LateSos::DisplayOnly { .. }) {
-            // Option (C): show, never store or relay.
-            if let Payload::Sos(sos) = &frame.payload {
-                self.push_event(AppEvent::SosReceived {
-                    sender: frame.sender_key_id,
-                    incident_id: sos.incident_id,
-                    sos: *sos,
-                    timestamp: frame.timestamp,
-                    age_s: now.unix.0.saturating_sub(frame.timestamp),
-                    clock_suspect: false,
-                    link,
-                    first_hop: false,
-                });
-            }
+        if late {
+            self.deliver_late(now, link, slot, &frame);
             return;
         }
         let relay = self.deliver(now, link, slot, &frame, bytes, dg, eff_ttl, clock_suspect);
@@ -944,6 +950,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                             clock_suspect,
                             link,
                             first_hop,
+                            late: false,
                         });
                         if first_hop {
                             self.send_heard(now, link, sender, sos.incident_id, sos.sos_seq);
@@ -1005,6 +1012,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     }
 
     fn handle_link_local(&mut self, now: Now, link: LinkId, frame: &Frame, region: &[u8]) {
+        bump(&mut self.stats.verifications);
         if self.verifier.verify(frame, region) == Verdict::Invalid {
             if let Some(p) = self.peers.get_mut(link) {
                 bump(&mut p.stats.invalid_signature);
@@ -1054,10 +1062,19 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                     bump(&mut self.stats.rate_limited);
                     return;
                 }
+                if peer.hello_key != Some(frame.sender_key_id)
+                    && self.key_links_full(link, frame.sender_key_id)
+                {
+                    bump(&mut self.stats.duplicate_key_rejected);
+                    self.request_disconnect(link);
+                    return;
+                }
+                let Some(peer) = self.peers.get_mut(link) else {
+                    return;
+                };
                 let first = peer.hello_key.is_none();
                 peer.hello_key = Some(frame.sender_key_id);
                 peer.last_hello_rx = Some(now.mono);
-                self.check_duplicate_link(now, link, frame.sender_key_id);
                 if first {
                     self.forward_to_new_link(now, link, frame.sender_key_id);
                 }
@@ -1078,37 +1095,21 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
     }
 
-    /// Two links to the same peer (both GATT roles connected): the node
-    /// with the lower key id drops the link where it is peripheral; the
-    /// other node does nothing, so exactly one link is closed.
+    /// True if `key` is already announced on `MAX_LINKS_PER_KEY` other
+    /// links that are not being closed.
     ///
-    /// The peer key comes from an unauthenticated-to-the-link HELLO, so a
-    /// replayed HELLO can trigger this (`docs/THREAT_MODEL.md`). At most one
-    /// such disconnect happens per `duplicate_link_cooldown_ms`.
-    fn check_duplicate_link(&mut self, now: Now, link: LinkId, peer_key: KeyId) {
-        let my_key = self.key_id();
-        if my_key >= peer_key {
-            return;
-        }
-        if self.last_duplicate_disconnect.is_some_and(|t| {
-            now.mono.saturating_millis_since(t) < self.config.duplicate_link_cooldown_ms
-        }) {
-            return;
-        }
-        let same: Vec<(LinkId, LinkRole)> = self
-            .peers
+    /// Two links to one peer are normal (both GATT roles connected) and are
+    /// both kept. Automatic closing of such duplicates is off until Phase 2:
+    /// the key comes from a HELLO that is not bound to the link, so a
+    /// replayed HELLO could make this node close a genuine link
+    /// (`docs/THREAT_MODEL.md`, HELLO replay). A further link with the same
+    /// key is refused instead; existing links are never closed.
+    fn key_links_full(&self, link: LinkId, key: KeyId) -> bool {
+        self.peers
             .iter()
-            .filter(|p| p.hello_key == Some(peer_key) && !p.disconnect_requested)
-            .map(|p| (p.link, p.role))
-            .collect();
-        if same.len() < 2 || !same.iter().any(|(l, _)| *l == link) {
-            return;
-        }
-        if let Some((victim, _)) = same.iter().find(|(_, r)| *r == LinkRole::Peripheral) {
-            self.last_duplicate_disconnect = Some(now.mono);
-            bump(&mut self.stats.duplicate_link_disconnects);
-            self.request_disconnect(*victim);
-        }
+            .filter(|p| p.link != link && p.hello_key == Some(key) && !p.disconnect_requested)
+            .count()
+            >= MAX_LINKS_PER_KEY
     }
 
     /// Store-and-forward: on the first HELLO of a link, send our own active
@@ -1120,7 +1121,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             let frame = inc.last_frame.clone();
             self.enqueue(link, frame, Priority::Critical);
         }
-        let past = self.forward_window_s();
+        let past = self.display_window_s();
         let list = self.sos.forwardable(
             now.unix.0,
             past,
@@ -1142,87 +1143,79 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
     }
 
-    #[cfg(not(feature = "sim"))]
-    fn forward_window_s(&self) -> u32 {
-        self.config.freshness_past_s
+    /// Oldest SOS age, in seconds, that is still shown or handed to a new
+    /// link: the display window, but never less than the relay window.
+    fn display_window_s(&self) -> u32 {
+        self.config
+            .sos_display_window_s
+            .max(self.config.freshness_past_s)
     }
 
-    #[cfg(feature = "sim")]
-    fn forward_window_s(&self) -> u32 {
-        match self.late {
-            LateSos::Off => self.config.freshness_past_s,
-            LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } => window_s,
-        }
+    /// An SOS or SOS_CANCEL older than the relay window but within the
+    /// display window.
+    fn within_display_window(&self, frame: &Frame, now: Now) -> bool {
+        matches!(frame.payload, Payload::Sos(_) | Payload::SosCancel(_))
+            && u64::from(frame.timestamp) + u64::from(self.display_window_s())
+                >= u64::from(now.unix.0)
     }
 
-    /// Q16 experiment switch (simulator only). Also stretches the SOS store
-    /// lifetime to the window, so stored beacons survive long enough.
-    #[cfg(feature = "sim")]
-    pub fn set_late_sos(&mut self, late: LateSos) {
-        self.late = late;
-        if let LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } = late {
-            let ms = u64::from(window_s).saturating_mul(1_000);
-            self.sos.set_ttl(ms.max(self.config.sos_store_ttl_ms));
-        }
-    }
-
-    /// Entries in the option (B) table.
-    #[cfg(feature = "sim")]
-    pub fn late_table_len(&self) -> usize {
-        self.seq_table.len()
-    }
-
-    #[cfg(feature = "sim")]
-    fn late_window_admits(&self, frame: &Frame, now: Now) -> bool {
-        let window = match self.late {
-            LateSos::Off => return false,
-            LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } => window_s,
-        };
-        matches!(frame.payload, Payload::Sos(_))
-            && u64::from(frame.timestamp) + u64::from(window) >= u64::from(now.unix.0)
-    }
-
-    /// Option (B): a late SOS is a replay unless its `sos_seq` is higher
-    /// than the highest seen for the incident. Records every accepted SOS.
-    #[cfg(feature = "sim")]
-    fn seq_table_rejects(&mut self, frame: &Frame, now: Now, late: bool) -> bool {
-        let LateSos::SeqTable { window_s, capacity } = self.late else {
-            return false;
-        };
-        let Payload::Sos(sos) = &frame.payload else {
-            return false;
-        };
-        let life_ms =
-            (u64::from(window_s) + u64::from(self.config.freshness_future_s)).saturating_mul(1_000);
-        self.seq_table
-            .retain(|_, (_, t)| now.mono.saturating_millis_since(*t) < life_ms);
-        let key = SosKey {
-            sender: frame.sender_key_id,
-            incident: sos.incident_id,
-        };
-        match self.seq_table.get_mut(&key) {
-            Some((seq, _)) if late && sos.sos_seq <= *seq => return true,
-            Some((seq, t)) => {
-                if sos.sos_seq > *seq {
-                    *seq = sos.sos_seq;
-                    *t = now.mono;
+    /// Q16 option (C), `docs/PHASE1_DESIGN.md`: a verified SOS older than
+    /// the relay window is shown (flagged `late`) unless the store already
+    /// holds the same or a newer beacon or a cancel for it. It is never
+    /// stored, relayed, or answered with HEARD, so a recording played back
+    /// elsewhere reaches one hop only. A late SOS_CANCEL is applied to the
+    /// store and reported, and not relayed.
+    fn deliver_late(&mut self, now: Now, link: LinkId, slot: u8, frame: &Frame) {
+        let sender = frame.sender_key_id;
+        match &frame.payload {
+            Payload::Sos(sos) => {
+                let skey = SosKey {
+                    sender,
+                    incident: sos.incident_id,
+                };
+                if self.sos.peek(&skey, sos.sos_seq) != Peek::Accept {
+                    bump(&mut self.stats.superseded);
+                    return;
+                }
+                bump(&mut self.stats.late_shown);
+                let first_hop = self
+                    .peers
+                    .get(link)
+                    .is_some_and(|p| p.hello_key == Some(sender));
+                self.push_event(AppEvent::SosReceived {
+                    sender,
+                    incident_id: sos.incident_id,
+                    sos: *sos,
+                    timestamp: frame.timestamp,
+                    age_s: now.unix.0.saturating_sub(frame.timestamp),
+                    clock_suspect: false,
+                    link,
+                    first_hop,
+                    late: true,
+                });
+            }
+            Payload::SosCancel(c) => {
+                let skey = SosKey {
+                    sender,
+                    incident: c.incident_id,
+                };
+                if self.verifier.authenticates() {
+                    self.sos.cancel(now.mono, skey, Some(slot));
+                    self.push_event(AppEvent::SosCancelled {
+                        sender,
+                        incident_id: c.incident_id,
+                        reason: c.reason,
+                    });
+                } else {
+                    self.push_event(AppEvent::SosCancelClaimed {
+                        sender,
+                        incident_id: c.incident_id,
+                        reason: c.reason,
+                    });
                 }
             }
-            None => {
-                if self.seq_table.len() >= capacity.max(1) {
-                    let oldest = self
-                        .seq_table
-                        .iter()
-                        .min_by_key(|(k, (_, t))| (*t, **k))
-                        .map(|(k, _)| *k);
-                    if let Some(k) = oldest {
-                        self.seq_table.remove(&k);
-                    }
-                }
-                self.seq_table.insert(key, (sos.sos_seq, now.mono));
-            }
+            _ => {}
         }
-        false
     }
 
     // ------------------------------------------------------------------

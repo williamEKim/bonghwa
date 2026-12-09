@@ -11,6 +11,11 @@ use crate::queue::LinkQueue;
 use crate::ratelimit::TokenBucket;
 use crate::time::Instant;
 
+/// At most this many links may announce the same HELLO key. Two covers a
+/// peer connected in both GATT roles; a third link with that key is refused
+/// (`docs/THREAT_MODEL.md`, HELLO replay).
+pub const MAX_LINKS_PER_KEY: usize = 2;
+
 /// Platform-assigned link identifier. Must not be reused while the link is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(pub u64);

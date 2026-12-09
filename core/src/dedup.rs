@@ -4,7 +4,7 @@
 //! inserted (`docs/PHASE1_DESIGN.md` section 5.1). Lookups happen earlier and
 //! never insert.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use crate::ids::{KeyId, MessageId};
 use crate::time::Instant;
@@ -62,8 +62,6 @@ pub struct Entry {
 pub enum InsertError {
     /// The key is already present.
     Duplicate,
-    /// The source link already holds its share of the partition.
-    Quota,
 }
 
 /// Counters.
@@ -76,8 +74,10 @@ pub struct DedupStats {
     /// Entries removed before the end of their lifetime because the
     /// partition was full. Each one re-opens a replay window (R15).
     pub evicted_early: u64,
-    /// Inserts refused by the per-link quota.
-    pub quota_rejected: u64,
+    /// Entries removed before the end of their lifetime because their
+    /// source link reached its quota and sent a new frame. Each one also
+    /// re-opens a replay window for that frame (`docs/THREAT_MODEL.md`).
+    pub quota_evicted: u64,
 }
 
 /// Bit for a slot in a link mask.
@@ -86,20 +86,31 @@ pub fn slot_bit(slot: u8) -> u16 {
 }
 
 #[derive(Debug, Clone)]
+struct Stored {
+    entry: Entry,
+    seq: u64,
+}
+
+/// One partition. `order` holds every entry by insertion sequence;
+/// `by_slot` holds the entries attributed to each source slot, also by
+/// sequence, so the oldest entry of a slot is found without a scan.
+#[derive(Debug, Clone)]
 struct Part {
     capacity: usize,
-    map: BTreeMap<DedupKey, Entry>,
-    order: VecDeque<DedupKey>,
-    per_slot: [usize; MAX_SLOTS],
+    next_seq: u64,
+    map: BTreeMap<DedupKey, Stored>,
+    order: BTreeMap<u64, DedupKey>,
+    by_slot: [BTreeMap<u64, DedupKey>; MAX_SLOTS],
 }
 
 impl Part {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            next_seq: 0,
             map: BTreeMap::new(),
-            order: VecDeque::new(),
-            per_slot: [0; MAX_SLOTS],
+            order: BTreeMap::new(),
+            by_slot: core::array::from_fn(|_| BTreeMap::new()),
         }
     }
 
@@ -107,36 +118,95 @@ impl Part {
         (self.capacity.saturating_mul(percent) / 100).max(1)
     }
 
-    fn release_slot(&mut self, slot: Option<u8>) {
-        if let Some(c) = slot.and_then(|s| self.per_slot.get_mut(usize::from(s))) {
-            *c = c.saturating_sub(1);
-        }
+    fn slot_len(&self, slot: u8) -> usize {
+        self.by_slot.get(usize::from(slot)).map_or(0, BTreeMap::len)
     }
 
-    fn pop_front(&mut self) -> bool {
-        let Some(key) = self.order.pop_front() else {
+    fn remove(&mut self, key: &DedupKey) -> bool {
+        let Some(s) = self.map.remove(key) else {
             return false;
         };
-        if let Some(e) = self.map.remove(&key) {
-            self.release_slot(e.source_slot);
+        self.order.remove(&s.seq);
+        if let Some(m) = s
+            .entry
+            .source_slot
+            .and_then(|x| self.by_slot.get_mut(usize::from(x)))
+        {
+            m.remove(&s.seq);
         }
         true
     }
 
+    fn pop_front(&mut self) -> bool {
+        match self.order.first_key_value().map(|(_, k)| *k) {
+            Some(key) => self.remove(&key),
+            None => false,
+        }
+    }
+
+    fn pop_slot_front(&mut self, slot: u8) -> bool {
+        let key = self
+            .by_slot
+            .get(usize::from(slot))
+            .and_then(|m| m.first_key_value())
+            .map(|(_, k)| *k);
+        match key {
+            Some(key) => self.remove(&key),
+            None => false,
+        }
+    }
+
     fn expire(&mut self, now: Instant, ttl_ms: u64) -> u64 {
         let mut n = 0;
-        while let Some(&key) = self.order.front() {
+        while let Some(key) = self.order.first_key_value().map(|(_, k)| *k) {
             let expired = self
                 .map
                 .get(&key)
-                .is_none_or(|e| now.saturating_millis_since(e.inserted) >= ttl_ms);
+                .is_none_or(|s| now.saturating_millis_since(s.entry.inserted) >= ttl_ms);
             if !expired {
                 break;
             }
-            self.pop_front();
+            self.remove(&key);
             n += 1;
         }
         n
+    }
+
+    fn first_entry(&self) -> Option<&Entry> {
+        self.order
+            .first_key_value()
+            .and_then(|(_, k)| self.map.get(k))
+            .map(|s| &s.entry)
+    }
+
+    fn push(&mut self, key: DedupKey, entry: Entry) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(m) = entry
+            .source_slot
+            .and_then(|x| self.by_slot.get_mut(usize::from(x)))
+        {
+            m.insert(seq, key);
+        }
+        self.order.insert(seq, key);
+        self.map.insert(key, Stored { entry, seq });
+    }
+
+    fn forget_slot(&mut self, slot: u8) {
+        let bit = slot_bit(slot);
+        let attributed = self
+            .by_slot
+            .get_mut(usize::from(slot))
+            .map(core::mem::take)
+            .unwrap_or_default();
+        for key in attributed.values() {
+            if let Some(s) = self.map.get_mut(key) {
+                s.entry.source_slot = None;
+            }
+        }
+        for s in self.map.values_mut() {
+            s.entry.seen_links &= !bit;
+        }
     }
 }
 
@@ -191,7 +261,7 @@ impl DedupCache {
     pub fn next_expiry(&self) -> Option<Instant> {
         [&self.critical, &self.normal]
             .iter()
-            .filter_map(|p| p.order.front().and_then(|k| p.map.get(k)))
+            .filter_map(|p| p.first_entry())
             .map(|e| e.inserted.saturating_add_millis(self.ttl_ms))
             .min()
     }
@@ -202,30 +272,24 @@ impl DedupCache {
             .map
             .get(key)
             .or_else(|| self.normal.map.get(key))
+            .map(|s| &s.entry)
     }
 
     /// Looks up a key mutably (does not insert).
     pub fn get_mut(&mut self, key: &DedupKey) -> Option<&mut Entry> {
         if self.critical.map.contains_key(key) {
-            self.critical.map.get_mut(key)
+            self.critical.map.get_mut(key).map(|s| &mut s.entry)
         } else {
-            self.normal.map.get_mut(key)
+            self.normal.map.get_mut(key).map(|s| &mut s.entry)
         }
     }
 
-    /// True if `slot` may insert another entry into `partition`.
-    pub fn admits(&self, partition: Partition, slot: Option<u8>) -> bool {
-        let part = self.part(partition);
-        match slot {
-            None => true,
-            Some(s) => part
-                .per_slot
-                .get(usize::from(s))
-                .is_some_and(|&c| c < part.quota(self.quota_percent)),
-        }
-    }
-
-    /// Inserts an entry. A full partition evicts its oldest entry.
+    /// Inserts an entry.
+    ///
+    /// A source link that already holds its quota of the partition gives up
+    /// its own oldest entry; a new frame is never refused for quota, so a
+    /// link that carried spam keeps carrying new frames (`docs/SIMULATOR.md`,
+    /// finding 1). A full partition then evicts its oldest entry overall.
     pub fn insert(
         &mut self,
         now: Instant,
@@ -237,23 +301,20 @@ impl DedupCache {
         if self.get(&key).is_some() {
             return Err(InsertError::Duplicate);
         }
-        if !self.admits(partition, entry.source_slot) {
-            self.stats.quota_rejected += 1;
-            return Err(InsertError::Quota);
-        }
+        let quota = self.part(partition).quota(self.quota_percent);
+        let mut quota_evicted = 0;
         let mut evicted = 0;
         let part = self.part_mut(partition);
+        if let Some(slot) = entry.source_slot {
+            while part.slot_len(slot) >= quota && part.pop_slot_front(slot) {
+                quota_evicted += 1;
+            }
+        }
         while part.map.len() >= part.capacity && part.pop_front() {
             evicted += 1;
         }
-        if let Some(c) = entry
-            .source_slot
-            .and_then(|s| part.per_slot.get_mut(usize::from(s)))
-        {
-            *c += 1;
-        }
-        part.order.push_back(key);
-        part.map.insert(key, entry);
+        part.push(key, entry);
+        self.stats.quota_evicted += quota_evicted;
         self.stats.evicted_early += evicted;
         self.stats.inserted += 1;
         Ok(())
@@ -263,18 +324,8 @@ impl DedupCache {
     /// link mask and releases its quota. A reconnecting attacker therefore
     /// gets a fresh quota (R13); the partition capacity still bounds memory.
     pub fn forget_slot(&mut self, slot: u8) {
-        let bit = slot_bit(slot);
-        for part in [&mut self.critical, &mut self.normal] {
-            for e in part.map.values_mut() {
-                e.seen_links &= !bit;
-                if e.source_slot == Some(slot) {
-                    e.source_slot = None;
-                }
-            }
-            if let Some(c) = part.per_slot.get_mut(usize::from(slot)) {
-                *c = 0;
-            }
-        }
+        self.critical.forget_slot(slot);
+        self.normal.forget_slot(slot);
     }
 
     /// Entries in a partition.
@@ -289,7 +340,8 @@ impl DedupCache {
 
     /// Entries in a partition attributed to each slot.
     pub fn occupancy_by_slot(&self, partition: Partition) -> [usize; MAX_SLOTS] {
-        self.part(partition).per_slot
+        let part = self.part(partition);
+        core::array::from_fn(|i| part.by_slot.get(i).map_or(0, BTreeMap::len))
     }
 
     /// Counters.
@@ -360,25 +412,55 @@ mod tests {
     }
 
     #[test]
-    fn quota_limits_one_slot() {
+    fn full_quota_evicts_the_slots_own_oldest() {
         let mut d = DedupCache::new(8, 8, 10_000, 25); // quota 2
         d.insert(t(0), key(1), Partition::Critical, entry(0, Some(3)))
             .unwrap();
-        d.insert(t(0), key(2), Partition::Critical, entry(0, Some(3)))
-            .unwrap();
-        assert_eq!(
-            d.insert(t(0), key(3), Partition::Critical, entry(0, Some(3))),
-            Err(InsertError::Quota)
-        );
         d.insert(t(0), key(4), Partition::Critical, entry(0, Some(4)))
             .unwrap();
+        d.insert(t(1), key(2), Partition::Critical, entry(1, Some(3)))
+            .unwrap();
+        // Slot 3 is at its quota: the new frame is accepted and slot 3's
+        // oldest entry (key 1) goes, not slot 4's older entry.
+        d.insert(t(2), key(3), Partition::Critical, entry(2, Some(3)))
+            .unwrap();
+        assert!(d.get(&key(1)).is_none());
+        assert!(d.get(&key(2)).is_some());
+        assert!(d.get(&key(3)).is_some());
+        assert!(d.get(&key(4)).is_some());
+        assert_eq!(d.stats().quota_evicted, 1);
+        assert_eq!(d.stats().evicted_early, 0);
         d.insert(t(0), key(5), Partition::Critical, entry(0, None))
             .unwrap();
         assert_eq!(d.occupancy_by_slot(Partition::Critical)[3], 2);
         d.forget_slot(3);
         assert_eq!(d.occupancy_by_slot(Partition::Critical)[3], 0);
-        d.insert(t(0), key(3), Partition::Critical, entry(0, Some(3)))
+        // Detached entries stay until they expire or the partition fills.
+        assert!(d.get(&key(2)).is_some());
+        d.insert(t(3), key(6), Partition::Critical, entry(3, Some(3)))
             .unwrap();
+        d.insert(t(3), key(7), Partition::Critical, entry(3, Some(3)))
+            .unwrap();
+        assert!(
+            d.get(&key(2)).is_some(),
+            "detached entries are not slot 3's"
+        );
+        assert_eq!(d.stats().quota_evicted, 1);
+    }
+
+    #[test]
+    fn expiry_after_slot_eviction_keeps_order() {
+        let mut d = DedupCache::new(8, 8, 1_000, 25); // quota 2
+        for (n, at) in [(1u8, 0u64), (2, 10), (3, 20)] {
+            d.insert(t(at), key(n), Partition::Normal, entry(at, Some(0)))
+                .unwrap();
+        }
+        assert!(d.get(&key(1)).is_none());
+        assert_eq!(d.next_expiry(), Some(t(1_010)));
+        d.expire(t(1_010));
+        assert!(d.get(&key(2)).is_none());
+        assert!(d.get(&key(3)).is_some());
+        assert_eq!(d.occupancy_by_slot(Partition::Normal)[0], 1);
     }
 
     #[test]

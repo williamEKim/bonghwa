@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use crate::auth::{InsecureTestSigner, InsecureTestVerifier};
 use crate::config::Config;
 use crate::ids::{IncidentId, KeyId};
-use crate::node::{Action, AppEvent, LateSos, Node, SosRequest};
+use crate::node::{Action, AppEvent, Node, SosRequest};
 use crate::peers::{LinkId, LinkRole};
 use crate::rng::SplitMix64;
 use crate::time::{Instant, Now, UnixSeconds};
@@ -119,8 +119,6 @@ pub struct SimParams {
     pub config: Config,
     /// Link model.
     pub link: LinkModel,
-    /// Q16 experiment mode of every honest node.
-    pub late_sos: LateSos,
 }
 
 impl SimParams {
@@ -133,7 +131,6 @@ impl SimParams {
                 ..Config::default()
             },
             link: LinkModel::default(),
-            late_sos: LateSos::Off,
         }
     }
 }
@@ -158,8 +155,6 @@ pub struct Peaks {
     pub dedup_normal: usize,
     /// SOS store entries.
     pub sos_store: usize,
-    /// Option (B) table entries.
-    pub late_table: usize,
     /// Frames queued at one node.
     pub queued_frames: usize,
     /// Keys in the origination table.
@@ -168,10 +163,9 @@ pub struct Peaks {
 
 impl Peaks {
     /// Rough memory of these structures at their peaks, in bytes: dedup
-    /// entry about 56 B (design 5.2), stored beacon about 315 + 64 B, option
-    /// (B) table entry about 40 B.
+    /// entry about 56 B (design 5.2), stored beacon about 315 + 64 B.
     pub fn approx_bytes(&self) -> usize {
-        (self.dedup_critical + self.dedup_normal) * 56 + self.sos_store * 379 + self.late_table * 40
+        (self.dedup_critical + self.dedup_normal) * 56 + self.sos_store * 379
     }
 }
 
@@ -310,7 +304,7 @@ impl Sim {
             clippy::expect_used,
             reason = "simulator setup with a validated config"
         )]
-        let mut node = Node::new(
+        let node = Node::new(
             self.params.config.clone(),
             now,
             rng,
@@ -318,7 +312,6 @@ impl Sim {
             signer,
         )
         .expect("simulator config must be valid");
-        node.set_late_sos(self.params.late_sos);
         self.entities.push(SimEntity {
             body: Body::Honest(Box::new(node)),
             alive: true,
@@ -789,13 +782,11 @@ impl Sim {
             evs.push(e);
         }
         let s = n.sizes();
-        let late = n.late_table_len();
         let wake = n.poll_timeout().map(Instant::as_millis);
         let p = &mut self.peaks;
         p.dedup_critical = p.dedup_critical.max(s.dedup_critical);
         p.dedup_normal = p.dedup_normal.max(s.dedup_normal);
         p.sos_store = p.sos_store.max(s.sos_store);
-        p.late_table = p.late_table.max(late);
         p.queued_frames = p.queued_frames.max(s.queued_frames);
         p.origin_keys = p.origin_keys.max(s.origin_keys);
 

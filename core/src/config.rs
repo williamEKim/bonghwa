@@ -53,10 +53,6 @@ pub struct Config {
     pub hello_rekey: Rate,
     /// Interval at which this node sends HELLO on each link.
     pub hello_interval_ms: u64,
-    /// Minimum time between two duplicate-link disconnects (two links that
-    /// announce the same key). Bounds how often a replayed HELLO can make
-    /// this node drop a link (`docs/THREAT_MODEL.md`, HELLO replay).
-    pub duplicate_link_cooldown_ms: u64,
     /// A link with no inbound traffic for this long is disconnected.
     pub peer_idle_timeout_ms: u64,
     /// Origination limit per sender key for SOS.
@@ -85,8 +81,16 @@ pub struct Config {
     pub link_quota_percent: usize,
     /// SOS store capacity (incidents).
     pub sos_store_capacity: usize,
-    /// SOS store entry lifetime.
+    /// SOS store entry lifetime (location retention). At most
+    /// `MAX_SOS_RETENTION_MS`; also cut to the display window, see
+    /// [`Config::effective_sos_store_ttl_ms`].
     pub sos_store_ttl_ms: u64,
+    /// An SOS older than `freshness_past_s` but younger than this is shown
+    /// as late (never relayed or stored), and stored beacons up to this age
+    /// are handed to new links with TTL 0. The app may lower it, not raise
+    /// it above `MAX_SOS_RETENTION_MS`. Values below `freshness_past_s`
+    /// turn late display off.
+    pub sos_display_window_s: u32,
     /// Stored SOS beacons sent to a new link.
     pub sos_forward_per_link: usize,
     /// Relay jitter for SOS and SOS_CANCEL, inclusive range in ms.
@@ -121,7 +125,8 @@ pub struct Config {
     pub ack_ttl: u8,
     /// Incidents remembered per link for which HEARD was already sent.
     pub heard_memory_per_link: usize,
-    /// Pending application events kept before the oldest is dropped.
+    /// Pending application events kept before events are dropped (STATUS
+    /// and ACK first, SOS last; `AppEvent::EventsDropped` reports drops).
     pub max_pending_events: usize,
 }
 
@@ -141,7 +146,6 @@ impl Default for Config {
                 burst: 2,
             },
             hello_interval_ms: 60_000,
-            duplicate_link_cooldown_ms: 60_000,
             peer_idle_timeout_ms: 180_000,
             origin_sos: Rate {
                 tokens: 1,
@@ -172,11 +176,12 @@ impl Default for Config {
             clock_suspect_future_s: 60,
             link_quota_percent: 25,
             sos_store_capacity: 64,
-            sos_store_ttl_ms: 30 * 60_000,
+            sos_store_ttl_ms: 60 * 60_000,
+            sos_display_window_s: 60 * 60,
             sos_forward_per_link: 16,
             jitter_critical_ms: (10, 100),
             jitter_other_ms: (50, 500),
-            suppress_sos: 6,
+            suppress_sos: 3,
             suppress_ack: 4,
             suppress_status: 3,
             link_queue_capacity: 64,
@@ -195,6 +200,10 @@ impl Default for Config {
     }
 }
 
+/// Longest time a received SOS (and its location) is kept or shown: the
+/// promise in `docs/THREAT_MODEL.md` section 5.
+pub const MAX_SOS_RETENTION_MS: u64 = 60 * 60_000;
+
 /// A configuration value that breaks an invariant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -203,9 +212,9 @@ pub enum ConfigError {
     /// `dedup_ttl_ms`, otherwise a replay after dedup expiry can be accepted
     /// (`docs/PHASE1_DESIGN.md` section 5.3).
     FreshnessWindowNotBelowDedupTtl,
-    /// The SOS store must not keep data longer than the dedup cache (the
-    /// threat model promises at most 30 minutes).
-    SosStoreOutlivesDedup,
+    /// The SOS store or display window exceeds `MAX_SOS_RETENTION_MS`
+    /// (the threat model promises at most 60 minutes).
+    RetentionTooLong,
     /// A field is outside its allowed range.
     OutOfRange(&'static str),
 }
@@ -216,8 +225,8 @@ impl fmt::Display for ConfigError {
             ConfigError::FreshnessWindowNotBelowDedupTtl => {
                 f.write_str("freshness window must be shorter than the dedup TTL")
             }
-            ConfigError::SosStoreOutlivesDedup => {
-                f.write_str("SOS store lifetime must not exceed the dedup TTL")
+            ConfigError::RetentionTooLong => {
+                f.write_str("SOS store lifetime and display window must not exceed 60 minutes")
             }
             ConfigError::OutOfRange(field) => write!(f, "{field} out of range"),
         }
@@ -239,6 +248,15 @@ fn rate_ok(r: &Rate) -> bool {
 }
 
 impl Config {
+    /// SOS store lifetime actually used: `sos_store_ttl_ms`, cut to the
+    /// display window (but not below the relay window), so an app that
+    /// lowers `sos_display_window_s` also shortens location retention.
+    pub fn effective_sos_store_ttl_ms(&self) -> u64 {
+        let window_s = self.sos_display_window_s.max(self.freshness_past_s);
+        self.sos_store_ttl_ms
+            .min(u64::from(window_s).saturating_mul(1_000))
+    }
+
     /// Checks invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let window_ms = (u64::from(self.freshness_past_s) + u64::from(self.freshness_future_s))
@@ -246,8 +264,10 @@ impl Config {
         if window_ms >= self.dedup_ttl_ms {
             return Err(ConfigError::FreshnessWindowNotBelowDedupTtl);
         }
-        if self.sos_store_ttl_ms > self.dedup_ttl_ms {
-            return Err(ConfigError::SosStoreOutlivesDedup);
+        if self.sos_store_ttl_ms > MAX_SOS_RETENTION_MS
+            || u64::from(self.sos_display_window_s).saturating_mul(1_000) > MAX_SOS_RETENTION_MS
+        {
+            return Err(ConfigError::RetentionTooLong);
         }
         check(
             (1..=MAX_SLOTS).contains(&self.max_links),
@@ -330,10 +350,34 @@ mod tests {
     }
 
     #[test]
-    fn sos_store_must_not_outlive_dedup() {
-        let mut c = Config::default();
-        c.sos_store_ttl_ms = c.dedup_ttl_ms + 1;
-        assert_eq!(c.validate(), Err(ConfigError::SosStoreOutlivesDedup));
+    fn retention_is_capped_at_60_minutes() {
+        let c = Config {
+            sos_store_ttl_ms: MAX_SOS_RETENTION_MS + 1,
+            ..Config::default()
+        };
+        assert_eq!(c.validate(), Err(ConfigError::RetentionTooLong));
+        let c = Config {
+            sos_display_window_s: 60 * 60 + 1,
+            ..Config::default()
+        };
+        assert_eq!(c.validate(), Err(ConfigError::RetentionTooLong));
+    }
+
+    #[test]
+    fn lower_display_window_shortens_store_lifetime() {
+        assert_eq!(Config::default().effective_sos_store_ttl_ms(), 60 * 60_000);
+        let c = Config {
+            sos_display_window_s: 30 * 60,
+            ..Config::default()
+        };
+        assert_eq!(c.effective_sos_store_ttl_ms(), 30 * 60_000);
+        // Never below the relay window.
+        let c = Config {
+            sos_display_window_s: 0,
+            ..Config::default()
+        };
+        assert_eq!(c.effective_sos_store_ttl_ms(), 20 * 60_000);
+        c.validate().unwrap();
     }
 
     #[test]
