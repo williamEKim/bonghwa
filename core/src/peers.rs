@@ -47,6 +47,8 @@ pub struct PeerStats {
     pub malformed: u64,
     /// Frames that failed verification.
     pub invalid_signature: u64,
+    /// Key-change HELLOs dropped by the rekey limit.
+    pub hello_rekey_limited: u64,
 }
 
 /// State of one link.
@@ -66,6 +68,8 @@ pub struct Peer {
     pub critical: TokenBucket,
     /// Inbound frame budget for other types.
     pub normal: TokenBucket,
+    /// Limit on HELLOs that change the link's key.
+    pub rekey: TokenBucket,
     /// Times of recent malformed inputs.
     pub malformed: VecDeque<Instant>,
     /// Key id announced in the peer's last HELLO.
@@ -139,6 +143,7 @@ impl PeerTable {
             bytes: TokenBucket::new(config.link_bytes, now),
             critical: TokenBucket::new(config.link_critical_frames, now),
             normal: TokenBucket::new(config.link_normal_frames, now),
+            rekey: TokenBucket::new(config.hello_rekey, now),
             malformed: VecDeque::new(),
             hello_key: None,
             last_hello_rx: None,

@@ -617,3 +617,58 @@ fn replayed_hello_duplicate_disconnects_respect_cooldown() {
     assert_eq!(disconnects(&mut node).len(), 1);
     assert_eq!(node.stats().duplicate_link_disconnects, 2);
 }
+
+#[test]
+fn key_change_hellos_are_bounded_per_link() {
+    let mut node = make(31)(0, now_at(0));
+    let l = LinkId(1);
+    node.link_up(now_at(0), l, WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    let signers: Vec<InsecureTestSigner> = (1..=10u8)
+        .map(|i| InsecureTestSigner::with_key(PublicKey([i; 32])))
+        .collect();
+    let mut id = 0u8;
+    let mut send = |node: &mut TestNode, t: u64, s: &InsecureTestSigner| {
+        id = id.wrapping_add(1);
+        node.handle_pdu(now_at(t), l, &pdu_of(&hello_frame(s, now_at(t)), id));
+    };
+    // First HELLO sets the key; it is not a key change.
+    send(&mut node, 1_000, &signers[0]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[0])));
+    // Burst 2: two key changes in quick succession are accepted.
+    send(&mut node, 1_100, &signers[1]);
+    send(&mut node, 1_200, &signers[2]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[2])));
+    // The third within 30 s is dropped.
+    send(&mut node, 1_300, &signers[3]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[2])));
+    assert_eq!(node.peer_stats(l).unwrap().hello_rekey_limited, 1);
+    // One token per 30 s.
+    send(&mut node, 31_300, &signers[4]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[4])));
+    send(&mut node, 31_400, &signers[5]);
+    assert_eq!(node.peer_key(l), Some(kid(&signers[4])));
+    assert_eq!(node.stats().hello_rekey_limited, 2);
+}
+
+#[test]
+fn hellos_are_charged_to_the_link_frame_budget() {
+    // Same-key HELLOs within the spacing interval are dropped by the
+    // spacing rule, but each one still costs a normal-frame token first.
+    let mut node = make(32)(0, now_at(0));
+    let l = LinkId(1);
+    node.link_up(now_at(0), l, WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    let s = InsecureTestSigner::with_key(PublicKey([9; 32]));
+    let burst = Config::default().link_normal_frames.burst;
+    for i in 0..=burst {
+        let f = hello_frame(&s, now_at(1_000));
+        node.handle_pdu(now_at(1_000), l, &pdu_of(&f, i as u8));
+    }
+    assert_eq!(node.peer_stats(l).unwrap().frames_limited, 1);
+}
+
+fn kid(s: &InsecureTestSigner) -> KeyId {
+    use bonghwa_core::Signer;
+    KeyId::from_public_key(&s.public_key())
+}

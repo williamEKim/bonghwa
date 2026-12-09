@@ -934,12 +934,21 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 let Some(peer) = self.peers.get_mut(link) else {
                     return;
                 };
-                // A HELLO announcing a new key (after rotation) is accepted
-                // even inside the spacing interval.
-                if peer.hello_key == Some(frame.sender_key_id)
-                    && peer
-                        .last_hello_rx
-                        .is_some_and(|t| now.mono.saturating_millis_since(t) < min_gap)
+                // The frame was already charged to the link frame budget.
+                // A HELLO announcing a new key (after rotation) may arrive
+                // inside the spacing interval; such HELLOs are bounded by the
+                // per-link rekey bucket instead.
+                let changes_key = peer.hello_key.is_some_and(|k| k != frame.sender_key_id);
+                if changes_key {
+                    if !peer.rekey.try_take(now.mono, 1) {
+                        bump(&mut peer.stats.hello_rekey_limited);
+                        bump(&mut self.stats.hello_rekey_limited);
+                        bump(&mut self.stats.rate_limited);
+                        return;
+                    }
+                } else if peer
+                    .last_hello_rx
+                    .is_some_and(|t| now.mono.saturating_millis_since(t) < min_gap)
                 {
                     bump(&mut self.stats.rate_limited);
                     return;

@@ -46,6 +46,11 @@ pub struct Config {
     pub malformed_window_ms: u64,
     /// HELLOs from a link closer together than this are dropped.
     pub hello_min_interval_ms: u64,
+    /// Per-link limit on HELLOs that announce a key different from the
+    /// link's current key (rotation). These may arrive inside
+    /// `hello_min_interval_ms`; this bucket bounds them. Every HELLO is also
+    /// charged to `link_normal_frames`.
+    pub hello_rekey: Rate,
     /// Interval at which this node sends HELLO on each link.
     pub hello_interval_ms: u64,
     /// Minimum time between two duplicate-link disconnects (two links that
@@ -130,6 +135,11 @@ impl Default for Config {
             malformed_limit: 8,
             malformed_window_ms: 60_000,
             hello_min_interval_ms: 10_000,
+            hello_rekey: Rate {
+                tokens: 1,
+                per_ms: 30_000,
+                burst: 2,
+            },
             hello_interval_ms: 60_000,
             duplicate_link_cooldown_ms: 60_000,
             peer_idle_timeout_ms: 180_000,
@@ -247,6 +257,7 @@ impl Config {
             (&self.link_bytes, "link_bytes"),
             (&self.link_critical_frames, "link_critical_frames"),
             (&self.link_normal_frames, "link_normal_frames"),
+            (&self.hello_rekey, "hello_rekey"),
             (&self.origin_sos, "origin_sos"),
             (&self.origin_cancel, "origin_cancel"),
             (&self.origin_ack, "origin_ack"),
