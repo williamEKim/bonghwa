@@ -339,7 +339,7 @@ With several attacker devices, each on its own link, the quota multiplies. The s
 
 ## 6. Simulator
 
-Lives in `core/src/sim/` behind feature `sim`.
+Lives in `core/src/sim/` behind feature `sim`. **The implemented model, its assumptions, how it differs from real BLE, and results are in `docs/SIMULATOR.md`, which supersedes the model notes below where they differ** (link timing is modeled as 30-100 ms connection intervals with 4 PDUs per event instead of 15 ms per PDU; topologies are explicit in-range graphs instead of positions; adversaries are endpoints without a `Node`).
 
 ### Model
 
