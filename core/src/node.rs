@@ -1,0 +1,1484 @@
+//! The sans-I/O node: receive pipeline, relay decisions, own originations,
+//! timers. See `docs/PHASE1_DESIGN.md` sections 2, 4, and 5.
+//!
+//! The platform pushes inputs (`link_up`, `link_down`, `handle_pdu`,
+//! `handle_timeout`, application commands) with the current time as an
+//! argument, and pulls outputs (`poll_transmit`, `poll_action`,
+//! `poll_event`, `poll_timeout`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use crate::auth::{SignError, Signer, Verdict, Verifier};
+use crate::config::{Config, ConfigError, Rate};
+use crate::dedup::{DedupCache, DedupKey, Digest, Entry, InsertError, Partition, slot_bit};
+use crate::error::EncodeError;
+use crate::frag::Push;
+use crate::ids::{IncidentId, KeyId, MessageId};
+use crate::limits::MAX_FRAME_LEN;
+use crate::peers::{LinkId, LinkRejected, LinkRole, PeerTable};
+use crate::queue::{Priority, may_displace};
+use crate::ratelimit::{KeyedLimiter, TokenBucket};
+use crate::relay::{
+    Freshness, digest, freshness, is_critical_class, max_ttl, origin_class, partition, priority,
+};
+use crate::rng::{RandomSource, random_in, random_nonzero_id};
+use crate::sos::{Offer, SosKey, SosStore, StoredBeacon};
+use crate::time::{Instant, Now};
+use crate::wire::{
+    Ack, AckKind, CancelReason, FLAG_ACK_REQUESTED, Frame, Hello, Location, MessageType, Payload,
+    Sos, SosCancel, SosKind, Status, StatusCode, TTL_OFFSET, Text, signed_region,
+};
+
+/// Something the platform must do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Frames are waiting on this link; call `poll_transmit` for it.
+    LinkReady(LinkId),
+    /// Close this link (misbehaving, idle, or duplicate).
+    Disconnect(LinkId),
+}
+
+/// Something the application should show or know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    /// This build or verifier does not authenticate messages. The
+    /// application must show a persistent warning.
+    InsecureBuild,
+    /// A new incident or a newer beacon of a known incident.
+    SosReceived {
+        /// Sender key id (pinned for the incident).
+        sender: KeyId,
+        /// Incident id.
+        incident_id: IncidentId,
+        /// Beacon contents.
+        sos: Sos,
+        /// Sender timestamp.
+        timestamp: u32,
+        /// Seconds between the timestamp and the local wall clock (0 if ahead).
+        age_s: u32,
+        /// The sender's clock is ahead of ours by more than the threshold.
+        clock_suspect: bool,
+        /// Link it arrived on.
+        link: LinkId,
+        /// The sender is the directly connected peer.
+        first_hop: bool,
+    },
+    /// A verified cancel removed an incident (authenticated builds only).
+    SosCancelled {
+        /// Sender key id.
+        sender: KeyId,
+        /// Incident id.
+        incident_id: IncidentId,
+        /// Reason.
+        reason: CancelReason,
+    },
+    /// A cancel was received but not honored, because frames are not
+    /// authenticated (design decision Q8). Show it as unverified.
+    SosCancelClaimed {
+        /// Sender key id.
+        sender: KeyId,
+        /// Incident id.
+        incident_id: IncidentId,
+        /// Reason.
+        reason: CancelReason,
+    },
+    /// A STATUS message.
+    StatusReceived {
+        /// Sender key id.
+        sender: KeyId,
+        /// Contents (untrusted; never auto-link).
+        status: Status,
+        /// Sender timestamp.
+        timestamp: u32,
+        /// Seconds between the timestamp and the local wall clock.
+        age_s: u32,
+        /// Sender clock ahead of ours.
+        clock_suspect: bool,
+        /// Link it arrived on.
+        link: LinkId,
+    },
+    /// An acknowledgment of this node's active SOS.
+    AckReceived {
+        /// HEARD (a neighbor received it) or RESPONDER (a person saw it).
+        kind: AckKind,
+        /// Key id of the acknowledging device.
+        from: KeyId,
+        /// The acknowledged incident.
+        incident_id: IncidentId,
+        /// Highest beacon sequence the acknowledger saw.
+        sos_seq: u16,
+        /// Link it arrived on.
+        link: LinkId,
+    },
+    /// The number of links changed.
+    PeersChanged {
+        /// Links now up.
+        count: usize,
+    },
+}
+
+/// Contents of an SOS to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SosRequest {
+    /// Kind of emergency.
+    pub kind: SosKind,
+    /// People count (0 unknown, 255 many).
+    pub people: u8,
+    /// Battery percent or 255.
+    pub battery: u8,
+    /// Location, only if the user chose to include it.
+    pub location: Option<Location>,
+}
+
+/// Contents of a STATUS to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusRequest {
+    /// Code.
+    pub code: StatusCode,
+    /// Optional location.
+    pub location: Option<Location>,
+    /// Optional text.
+    pub text: Option<Text>,
+}
+
+/// Reference to a received SOS, for a responder ACK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SosRef {
+    /// Sender key id.
+    pub sender: KeyId,
+    /// Incident id.
+    pub incident_id: IncidentId,
+    /// Highest `sos_seq` seen.
+    pub sos_seq: u16,
+}
+
+/// Why a send command failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendError {
+    /// An incident is already active (or being cancelled).
+    IncidentActive,
+    /// No incident is active.
+    NoActiveIncident,
+    /// The frame could not be encoded.
+    Encode(EncodeError),
+    /// The signer failed.
+    Sign(SignError),
+}
+
+/// Why a node could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NodeError {
+    /// Invalid configuration.
+    Config(ConfigError),
+    /// The initial key rotation failed.
+    Sign(SignError),
+}
+
+/// Counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeStats {
+    /// PDUs passed to `handle_pdu`.
+    pub pdus_received: u64,
+    /// PDUs for a link that is not up.
+    pub unknown_link: u64,
+    /// Complete frames reassembled.
+    pub frames_received: u64,
+    /// Malformed PDUs or frames.
+    pub malformed: u64,
+    /// Dropped by per-link byte or frame budgets or HELLO spacing.
+    pub rate_limited: u64,
+    /// Byte-identical duplicates (signed region).
+    pub duplicates: u64,
+    /// Different frames reusing a seen `(sender_key_id, message_id)`.
+    pub id_conflicts: u64,
+    /// Failed verification.
+    pub invalid_signature: u64,
+    /// Outside the freshness window.
+    pub stale: u64,
+    /// Dropped by per-key origination limits.
+    pub origin_limited: u64,
+    /// Dropped by per-link dedup quota.
+    pub quota_rejected: u64,
+    /// ACKs referencing an ACK.
+    pub ack_of_ack: u64,
+    /// SOS beacons older than the stored one, or of a cancelled incident.
+    pub superseded: u64,
+    /// Relay transmissions performed (each may go to several links).
+    pub relayed: u64,
+    /// Relays cancelled by duplicate suppression.
+    pub relay_suppressed: u64,
+    /// Relays or store-and-forward sends dropped by the global budget.
+    pub relay_budget_dropped: u64,
+    /// TTL-upgrade relays scheduled.
+    pub upgrades: u64,
+    /// Frames dropped from or refused by full queues.
+    pub queue_dropped: u64,
+    /// Events dropped because the application did not poll.
+    pub events_dropped: u64,
+    /// Calls whose monotonic time went backwards.
+    pub clock_regressions: u64,
+    /// Key rotations.
+    pub key_rotations: u64,
+    /// Stored SOS beacons sent to new links.
+    pub stored_forwarded: u64,
+}
+
+/// Current sizes of bounded structures (for tests and fuzzing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sizes {
+    /// Links up.
+    pub peers: usize,
+    /// Dedup entries, critical partition.
+    pub dedup_critical: usize,
+    /// Dedup entries, normal partition.
+    pub dedup_normal: usize,
+    /// SOS store entries.
+    pub sos_store: usize,
+    /// Frames waiting in all link queues.
+    pub queued_frames: usize,
+    /// Relays waiting for their jitter timer.
+    pub pending_relays: usize,
+    /// Keys tracked by origination limits.
+    pub origin_keys: usize,
+    /// Events not yet polled.
+    pub events: usize,
+    /// Actions not yet polled.
+    pub actions: usize,
+    /// Bytes buffered in reassemblers.
+    pub reassembly_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRelay {
+    frame: Arc<[u8]>,
+    priority: Priority,
+    due: Instant,
+    upgrade: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CancelState {
+    reason: CancelReason,
+    started: Instant,
+    sent: usize,
+    next: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct Incident {
+    id: IncidentId,
+    seq: u16,
+    started: Instant,
+    beacons_sent: usize,
+    last_beacon: Instant,
+    next_beacon: Option<Instant>,
+    request: SosRequest,
+    last_frame: Arc<[u8]>,
+    cancel: Option<CancelState>,
+}
+
+/// An own frame, encoded and signed.
+#[derive(Debug, Clone)]
+struct Own {
+    key: DedupKey,
+    frame: Arc<[u8]>,
+    digest: Digest,
+    msg_type: MessageType,
+    ttl: u8,
+    priority: Priority,
+    partition: Option<Partition>,
+}
+
+fn with_ttl(bytes: &[u8], ttl: u8) -> Arc<[u8]> {
+    let mut v = bytes.to_vec();
+    if let Some(b) = v.get_mut(TTL_OFFSET) {
+        *b = ttl;
+    }
+    Arc::from(v)
+}
+
+fn bump(c: &mut u64) {
+    *c = c.saturating_add(1);
+}
+
+/// A Bonghwa node. Single-threaded; the platform calls it from one serial
+/// queue.
+pub struct Node<R, V, S> {
+    config: Config,
+    rng: R,
+    verifier: V,
+    signer: S,
+    now: Now,
+    peers: PeerTable,
+    dedup: DedupCache,
+    sos: SosStore,
+    origin: KeyedLimiter<(KeyId, u8)>,
+    relay_budget: TokenBucket,
+    key_rotated_at: Instant,
+    incident: Option<Incident>,
+    pending: BTreeMap<DedupKey, PendingRelay>,
+    timers: BTreeSet<(Instant, DedupKey)>,
+    actions: VecDeque<Action>,
+    events: VecDeque<AppEvent>,
+    stats: NodeStats,
+}
+
+impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
+    /// Creates a node. Rotates the signer's key immediately, so no key is
+    /// reused across restarts.
+    pub fn new(
+        config: Config,
+        now: Now,
+        rng: R,
+        verifier: V,
+        signer: S,
+    ) -> Result<Self, NodeError> {
+        config.validate().map_err(NodeError::Config)?;
+        let mut node = Self {
+            peers: PeerTable::new(config.max_links),
+            dedup: DedupCache::new(
+                config.dedup_critical_capacity,
+                config.dedup_normal_capacity,
+                config.dedup_ttl_ms,
+                config.link_quota_percent,
+            ),
+            sos: SosStore::new(
+                config.sos_store_capacity,
+                config.sos_store_ttl_ms,
+                config.link_quota_percent,
+            ),
+            origin: KeyedLimiter::new(config.origin_table_capacity),
+            relay_budget: TokenBucket::new(config.relay_budget, now.mono),
+            key_rotated_at: now.mono,
+            incident: None,
+            pending: BTreeMap::new(),
+            timers: BTreeSet::new(),
+            actions: VecDeque::new(),
+            events: VecDeque::new(),
+            stats: NodeStats::default(),
+            config,
+            rng,
+            verifier,
+            signer,
+            now,
+        };
+        node.signer.rotate(&mut node.rng).map_err(NodeError::Sign)?;
+        if cfg!(feature = "unauthenticated") || !node.verifier.authenticates() {
+            node.events.push_back(AppEvent::InsecureBuild);
+        }
+        Ok(node)
+    }
+
+    // ------------------------------------------------------------------
+    // Accessors
+    // ------------------------------------------------------------------
+
+    /// The current sender key id.
+    pub fn key_id(&self) -> KeyId {
+        KeyId::from_public_key(&self.signer.public_key())
+    }
+
+    /// The active incident, if any.
+    pub fn active_incident(&self) -> Option<IncidentId> {
+        self.incident.as_ref().map(|i| i.id)
+    }
+
+    /// Counters.
+    pub fn stats(&self) -> NodeStats {
+        self.stats
+    }
+
+    /// Dedup counters.
+    pub fn dedup_stats(&self) -> crate::dedup::DedupStats {
+        self.dedup.stats()
+    }
+
+    /// Dedup occupancy per peer slot for a partition.
+    pub fn dedup_occupancy(&self, partition: Partition) -> [usize; crate::dedup::MAX_SLOTS] {
+        self.dedup.occupancy_by_slot(partition)
+    }
+
+    /// Sizes of bounded structures.
+    pub fn sizes(&self) -> Sizes {
+        Sizes {
+            peers: self.peers.len(),
+            dedup_critical: self.dedup.len(Partition::Critical),
+            dedup_normal: self.dedup.len(Partition::Normal),
+            sos_store: self.sos.len(),
+            queued_frames: self.queued_total(),
+            pending_relays: self.pending.len(),
+            origin_keys: self.origin.len(),
+            events: self.events.len(),
+            actions: self.actions.len(),
+            reassembly_bytes: self
+                .peers
+                .iter()
+                .map(|p| p.reassembler.buffered_len())
+                .sum(),
+        }
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    // ------------------------------------------------------------------
+    // Time and output queues
+    // ------------------------------------------------------------------
+
+    fn observe(&mut self, now: Now) -> Now {
+        let mono = if now.mono < self.now.mono {
+            bump(&mut self.stats.clock_regressions);
+            self.now.mono
+        } else {
+            now.mono
+        };
+        self.now = Now {
+            mono,
+            unix: now.unix,
+        };
+        self.now
+    }
+
+    fn push_event(&mut self, e: AppEvent) {
+        if self.events.len() >= self.config.max_pending_events {
+            self.events.pop_front();
+            bump(&mut self.stats.events_dropped);
+        }
+        self.events.push_back(e);
+    }
+
+    fn push_action(&mut self, a: Action) {
+        if self.actions.contains(&a) {
+            return;
+        }
+        if self.actions.len() >= self.config.max_pending_events {
+            self.actions.pop_front();
+        }
+        self.actions.push_back(a);
+    }
+
+    fn request_disconnect(&mut self, link: LinkId) {
+        if let Some(p) = self.peers.get_mut(link)
+            && !p.disconnect_requested
+        {
+            p.disconnect_requested = true;
+            self.push_action(Action::Disconnect(link));
+        }
+    }
+
+    /// Next action for the platform.
+    pub fn poll_action(&mut self) -> Option<Action> {
+        self.actions.pop_front()
+    }
+
+    /// Next application event.
+    pub fn poll_event(&mut self) -> Option<AppEvent> {
+        self.events.pop_front()
+    }
+
+    /// Writes the next PDU for `link` into `buf` and returns its length.
+    /// Call while the link can accept writes, until it returns `None`.
+    /// `buf` should hold at least the link's `max_write_len` bytes.
+    pub fn poll_transmit(&mut self, now: Now, link: LinkId, buf: &mut [u8]) -> Option<usize> {
+        self.observe(now);
+        self.peers.get_mut(link)?.queue.write_next(buf)
+    }
+
+    /// When `handle_timeout` must be called next (monotonic).
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        let mut t: Vec<Instant> = Vec::new();
+        if let Some((due, _)) = self.timers.first() {
+            t.push(*due);
+        }
+        match &self.incident {
+            Some(inc) => {
+                t.extend(inc.next_beacon);
+                t.extend(inc.cancel.as_ref().and_then(|c| c.next));
+            }
+            None => t.push(
+                self.key_rotated_at
+                    .saturating_add_millis(self.config.key_rotation_ms),
+            ),
+        }
+        for p in self.peers.iter() {
+            t.push(p.next_hello);
+            if !p.disconnect_requested {
+                t.push(
+                    p.last_rx
+                        .saturating_add_millis(self.config.peer_idle_timeout_ms),
+                );
+            }
+            t.extend(p.reassembler.deadline());
+        }
+        t.extend(self.dedup.next_expiry());
+        t.extend(self.sos.next_expiry());
+        t.into_iter().min()
+    }
+
+    // ------------------------------------------------------------------
+    // Links
+    // ------------------------------------------------------------------
+
+    /// A link came up. `max_write_len` is the negotiated ATT MTU minus 3.
+    pub fn link_up(
+        &mut self,
+        now: Now,
+        link: LinkId,
+        max_write_len: u16,
+        role: LinkRole,
+    ) -> Result<(), LinkRejected> {
+        let now = self.observe(now);
+        let interval = self.config.hello_interval_ms;
+        let peer = self.peers.insert(
+            now.mono,
+            &self.config,
+            link,
+            usize::from(max_write_len),
+            role,
+        )?;
+        peer.next_hello = now.mono.saturating_add_millis(interval);
+        self.send_hello(now, link);
+        let count = self.peers.len();
+        self.push_event(AppEvent::PeersChanged { count });
+        Ok(())
+    }
+
+    /// A link went down.
+    pub fn link_down(&mut self, now: Now, link: LinkId) {
+        self.observe(now);
+        if let Some(p) = self.peers.remove(link) {
+            self.dedup.forget_slot(p.slot);
+            self.sos.forget_slot(p.slot);
+            self.actions.retain(|a| match a {
+                Action::LinkReady(l) | Action::Disconnect(l) => *l != link,
+            });
+            let count = self.peers.len();
+            self.push_event(AppEvent::PeersChanged { count });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Receive pipeline
+    // ------------------------------------------------------------------
+
+    /// A PDU arrived on `link`.
+    pub fn handle_pdu(&mut self, now: Now, link: LinkId, pdu: &[u8]) {
+        let now = self.observe(now);
+        bump(&mut self.stats.pdus_received);
+        let Some(peer) = self.peers.get_mut(link) else {
+            bump(&mut self.stats.unknown_link);
+            return;
+        };
+        peer.last_rx = now.mono;
+        let cost = u32::try_from(pdu.len()).unwrap_or(u32::MAX);
+        if !peer.bytes.try_take(now.mono, cost) {
+            bump(&mut peer.stats.bytes_limited);
+            bump(&mut self.stats.rate_limited);
+            return;
+        }
+        match peer.reassembler.push(now.mono, pdu) {
+            Err(_) => self.note_malformed(now, link),
+            Ok(Push::Incomplete) => {}
+            Ok(Push::Complete(bytes)) => self.handle_frame(now, link, &bytes),
+        }
+    }
+
+    fn note_malformed(&mut self, now: Now, link: LinkId) {
+        bump(&mut self.stats.malformed);
+        let window = self.config.malformed_window_ms;
+        let limit = self.config.malformed_limit;
+        let Some(peer) = self.peers.get_mut(link) else {
+            return;
+        };
+        bump(&mut peer.stats.malformed);
+        peer.malformed.push_back(now.mono);
+        while peer
+            .malformed
+            .front()
+            .is_some_and(|t| now.mono.saturating_millis_since(*t) >= window)
+        {
+            peer.malformed.pop_front();
+        }
+        while peer.malformed.len() > limit.saturating_add(1) {
+            peer.malformed.pop_front();
+        }
+        if peer.malformed.len() > limit {
+            self.request_disconnect(link);
+        }
+    }
+
+    fn handle_frame(&mut self, now: Now, link: LinkId, bytes: &[u8]) {
+        bump(&mut self.stats.frames_received);
+        let Ok(frame) = Frame::decode(bytes) else {
+            self.note_malformed(now, link);
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(link) else {
+            return;
+        };
+        let slot = peer.slot;
+        let allowed = if is_critical_class(&frame.payload) {
+            peer.critical.try_take(now.mono, 1)
+        } else {
+            peer.normal.try_take(now.mono, 1)
+        };
+        if !allowed {
+            bump(&mut peer.stats.frames_limited);
+            bump(&mut self.stats.rate_limited);
+            return;
+        }
+        let Ok(region) = signed_region(bytes) else {
+            self.note_malformed(now, link);
+            return;
+        };
+        if frame.payload.is_link_local() {
+            self.handle_link_local(now, link, &frame, &region);
+            return;
+        }
+
+        let eff_ttl = frame.ttl.min(max_ttl(&frame.payload));
+        let dg = digest(&region);
+        let key = DedupKey {
+            sender: frame.sender_key_id,
+            message_id: frame.message_id,
+        };
+        let prio = priority(&frame.payload);
+
+        // Duplicate path: lookup only, never insert.
+        if self.dedup.get(&key).is_some() {
+            self.handle_duplicate(now, slot, key, dg, eff_ttl, bytes, prio);
+            return;
+        }
+
+        if self.verifier.verify(&frame, &region) == Verdict::Invalid {
+            if let Some(p) = self.peers.get_mut(link) {
+                bump(&mut p.stats.invalid_signature);
+            }
+            bump(&mut self.stats.invalid_signature);
+            return;
+        }
+
+        let clock_suspect = match freshness(
+            frame.timestamp,
+            now.unix.0,
+            self.config.freshness_past_s,
+            self.config.freshness_future_s,
+            self.config.clock_suspect_future_s,
+        ) {
+            Freshness::Fresh { clock_suspect } => clock_suspect,
+            Freshness::TooOld | Freshness::TooNew => {
+                bump(&mut self.stats.stale);
+                return;
+            }
+        };
+
+        if let Payload::Ack(a) = &frame.payload {
+            let referenced = DedupKey {
+                sender: a.ref_sender_key_id,
+                message_id: a.ref_message_id,
+            };
+            if self
+                .dedup
+                .get(&referenced)
+                .is_some_and(|e| e.msg_type == MessageType::Ack)
+            {
+                bump(&mut self.stats.ack_of_ack);
+                return;
+            }
+        }
+
+        let rate = self.origin_rate(&frame.payload);
+        let class = origin_class(&frame.payload);
+        if !self
+            .origin
+            .try_take(now.mono, (frame.sender_key_id, class), rate, 1)
+        {
+            bump(&mut self.stats.origin_limited);
+            return;
+        }
+
+        let Some(part) = partition(&frame.payload) else {
+            return;
+        };
+        let entry = Entry {
+            digest: dg,
+            msg_type: frame.msg_type(),
+            inserted: now.mono,
+            best_ttl: eff_ttl,
+            relays: 0,
+            upgraded: false,
+            dup_count: 0,
+            seen_links: slot_bit(slot),
+            source_slot: Some(slot),
+        };
+        match self.dedup.insert(now.mono, key, part, entry) {
+            Ok(()) => {}
+            Err(InsertError::Quota) => {
+                bump(&mut self.stats.quota_rejected);
+                return;
+            }
+            Err(InsertError::Duplicate) => return,
+        }
+
+        let relay = self.deliver(now, link, slot, &frame, bytes, dg, eff_ttl, clock_suspect);
+        if relay && eff_ttl > 0 {
+            self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_duplicate(
+        &mut self,
+        now: Now,
+        slot: u8,
+        key: DedupKey,
+        dg: Digest,
+        eff_ttl: u8,
+        bytes: &[u8],
+        prio: Priority,
+    ) {
+        let Some(e) = self.dedup.get_mut(&key) else {
+            return;
+        };
+        if e.digest != dg {
+            bump(&mut self.stats.id_conflicts);
+            return;
+        }
+        bump(&mut self.stats.duplicates);
+        e.seen_links |= slot_bit(slot);
+        e.dup_count = e.dup_count.saturating_add(1);
+        if eff_ttl <= e.best_ttl {
+            return;
+        }
+        e.best_ttl = eff_ttl;
+        if let Some(p) = self.pending.get_mut(&key) {
+            // The first relay has not fired yet: send it with the higher TTL.
+            p.frame = with_ttl(bytes, eff_ttl - 1);
+            return;
+        }
+        if e.upgraded || e.relays >= 2 || eff_ttl == 0 {
+            return;
+        }
+        e.upgraded = true;
+        bump(&mut self.stats.upgrades);
+        self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, true);
+    }
+
+    fn origin_rate(&self, payload: &Payload) -> Rate {
+        match payload {
+            Payload::Sos(_) => self.config.origin_sos,
+            Payload::SosCancel(_) => self.config.origin_cancel,
+            Payload::Ack(_) => self.config.origin_ack,
+            Payload::Status(_) | Payload::Hello(_) => self.config.origin_status,
+        }
+    }
+
+    fn is_my_incident(&self, sender: KeyId, incident: IncidentId) -> bool {
+        self.incident.as_ref().is_some_and(|i| i.id == incident) && sender == self.key_id()
+    }
+
+    /// Delivers a newly accepted frame. Returns whether to relay it.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver(
+        &mut self,
+        now: Now,
+        link: LinkId,
+        slot: u8,
+        frame: &Frame,
+        bytes: &[u8],
+        dg: Digest,
+        eff_ttl: u8,
+        clock_suspect: bool,
+    ) -> bool {
+        let age_s = now.unix.0.saturating_sub(frame.timestamp);
+        let sender = frame.sender_key_id;
+        match &frame.payload {
+            Payload::Sos(sos) => {
+                let skey = SosKey {
+                    sender,
+                    incident: sos.incident_id,
+                };
+                let beacon = StoredBeacon {
+                    frame: with_ttl(bytes, eff_ttl),
+                    seq: sos.sos_seq,
+                    digest: dg,
+                    timestamp: frame.timestamp,
+                    ttl: eff_ttl,
+                };
+                match self.sos.offer(now.mono, skey, beacon, Some(slot)) {
+                    Offer::New | Offer::Updated | Offer::Rejected => {
+                        let first_hop = self
+                            .peers
+                            .get(link)
+                            .is_some_and(|p| p.hello_key == Some(sender));
+                        self.push_event(AppEvent::SosReceived {
+                            sender,
+                            incident_id: sos.incident_id,
+                            sos: *sos,
+                            timestamp: frame.timestamp,
+                            age_s,
+                            clock_suspect,
+                            link,
+                            first_hop,
+                        });
+                        if first_hop {
+                            self.send_heard(now, link, sender, sos.incident_id, sos.sos_seq);
+                        }
+                        true
+                    }
+                    Offer::Superseded | Offer::Cancelled => {
+                        bump(&mut self.stats.superseded);
+                        false
+                    }
+                }
+            }
+            Payload::SosCancel(c) => {
+                let skey = SosKey {
+                    sender,
+                    incident: c.incident_id,
+                };
+                if self.verifier.authenticates() {
+                    self.sos.cancel(now.mono, skey, Some(slot));
+                    self.push_event(AppEvent::SosCancelled {
+                        sender,
+                        incident_id: c.incident_id,
+                        reason: c.reason,
+                    });
+                } else {
+                    self.push_event(AppEvent::SosCancelClaimed {
+                        sender,
+                        incident_id: c.incident_id,
+                        reason: c.reason,
+                    });
+                }
+                true
+            }
+            Payload::Status(s) => {
+                self.push_event(AppEvent::StatusReceived {
+                    sender,
+                    status: s.clone(),
+                    timestamp: frame.timestamp,
+                    age_s,
+                    clock_suspect,
+                    link,
+                });
+                true
+            }
+            Payload::Ack(a) => {
+                if self.is_my_incident(a.ref_sender_key_id, a.ref_message_id) {
+                    self.push_event(AppEvent::AckReceived {
+                        kind: a.kind,
+                        from: sender,
+                        incident_id: a.ref_message_id,
+                        sos_seq: a.ref_sos_seq,
+                        link,
+                    });
+                }
+                true
+            }
+            Payload::Hello(_) => false,
+        }
+    }
+
+    fn handle_link_local(&mut self, now: Now, link: LinkId, frame: &Frame, region: &[u8]) {
+        if self.verifier.verify(frame, region) == Verdict::Invalid {
+            if let Some(p) = self.peers.get_mut(link) {
+                bump(&mut p.stats.invalid_signature);
+            }
+            bump(&mut self.stats.invalid_signature);
+            return;
+        }
+        // Link-local frames are not cached, so the freshness window is the
+        // only bound on replaying them onto another link. Within the window
+        // a replayed HELLO is still accepted (Noise in Phase 2
+        // binds HELLO to the link).
+        if !matches!(
+            freshness(
+                frame.timestamp,
+                now.unix.0,
+                self.config.freshness_past_s,
+                self.config.freshness_future_s,
+                self.config.clock_suspect_future_s,
+            ),
+            Freshness::Fresh { .. }
+        ) {
+            bump(&mut self.stats.stale);
+            return;
+        }
+        match &frame.payload {
+            Payload::Hello(_) => {
+                let min_gap = self.config.hello_min_interval_ms;
+                let Some(peer) = self.peers.get_mut(link) else {
+                    return;
+                };
+                // A HELLO announcing a new key (after rotation) is accepted
+                // even inside the spacing interval.
+                if peer.hello_key == Some(frame.sender_key_id)
+                    && peer
+                        .last_hello_rx
+                        .is_some_and(|t| now.mono.saturating_millis_since(t) < min_gap)
+                {
+                    bump(&mut self.stats.rate_limited);
+                    return;
+                }
+                let first = peer.hello_key.is_none();
+                peer.hello_key = Some(frame.sender_key_id);
+                peer.last_hello_rx = Some(now.mono);
+                self.check_duplicate_link(link, frame.sender_key_id);
+                if first {
+                    self.forward_to_new_link(now, link, frame.sender_key_id);
+                }
+            }
+            Payload::Ack(a)
+                if a.kind == AckKind::Heard
+                    && self.is_my_incident(a.ref_sender_key_id, a.ref_message_id) =>
+            {
+                self.push_event(AppEvent::AckReceived {
+                    kind: AckKind::Heard,
+                    from: frame.sender_key_id,
+                    incident_id: a.ref_message_id,
+                    sos_seq: a.ref_sos_seq,
+                    link,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Two links to the same peer (both GATT roles connected): the node
+    /// with the lower key id drops the link where it is peripheral; the
+    /// other node does nothing, so exactly one link is closed.
+    fn check_duplicate_link(&mut self, link: LinkId, peer_key: KeyId) {
+        let my_key = self.key_id();
+        if my_key >= peer_key {
+            return;
+        }
+        let same: Vec<(LinkId, LinkRole)> = self
+            .peers
+            .iter()
+            .filter(|p| p.hello_key == Some(peer_key) && !p.disconnect_requested)
+            .map(|p| (p.link, p.role))
+            .collect();
+        if same.len() < 2 || !same.iter().any(|(l, _)| *l == link) {
+            return;
+        }
+        if let Some((victim, _)) = same.iter().find(|(_, r)| *r == LinkRole::Peripheral) {
+            self.request_disconnect(*victim);
+        }
+    }
+
+    /// Store-and-forward: on the first HELLO of a link, send our own active
+    /// beacon and stored beacons of others.
+    fn forward_to_new_link(&mut self, now: Now, link: LinkId, peer_key: KeyId) {
+        if let Some(inc) = &self.incident
+            && inc.cancel.is_none()
+        {
+            let frame = inc.last_frame.clone();
+            self.enqueue(link, frame, Priority::Critical);
+        }
+        let list = self.sos.forwardable(
+            now.unix.0,
+            self.config.freshness_past_s,
+            Some(peer_key),
+            self.config.sos_forward_per_link,
+        );
+        for b in list {
+            if !self.relay_budget.try_take(now.mono, 1) {
+                bump(&mut self.stats.relay_budget_dropped);
+                break;
+            }
+            let frame = with_ttl(&b.frame, b.ttl.saturating_sub(1));
+            if self.enqueue(link, frame, Priority::Critical) {
+                bump(&mut self.stats.stored_forwarded);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Relay scheduling
+    // ------------------------------------------------------------------
+
+    fn schedule_relay(
+        &mut self,
+        now: Now,
+        key: DedupKey,
+        frame: Arc<[u8]>,
+        prio: Priority,
+        upgrade: bool,
+    ) {
+        let (lo, hi) = if prio == Priority::Critical {
+            self.config.jitter_critical_ms
+        } else {
+            self.config.jitter_other_ms
+        };
+        let due = now
+            .mono
+            .saturating_add_millis(random_in(&mut self.rng, lo, hi));
+        let p = PendingRelay {
+            frame,
+            priority: prio,
+            due,
+            upgrade,
+        };
+        if let Some(old) = self.pending.insert(key, p) {
+            self.timers.remove(&(old.due, key));
+        }
+        self.timers.insert((due, key));
+    }
+
+    fn suppress_threshold(&self, prio: Priority) -> u16 {
+        match prio {
+            Priority::Critical | Priority::Control => self.config.suppress_sos,
+            Priority::Ack => self.config.suppress_ack,
+            Priority::Normal => self.config.suppress_status,
+        }
+    }
+
+    fn fire_relays(&mut self, now: Now) {
+        while let Some(&(due, key)) = self.timers.first() {
+            if due > now.mono {
+                break;
+            }
+            self.timers.pop_first();
+            if let Some(p) = self.pending.remove(&key) {
+                self.fire_relay(now, key, p);
+            }
+        }
+    }
+
+    fn fire_relay(&mut self, now: Now, key: DedupKey, p: PendingRelay) {
+        let k = self.suppress_threshold(p.priority);
+        let Some(e) = self.dedup.get_mut(&key) else {
+            return;
+        };
+        if !p.upgrade && e.dup_count >= k {
+            bump(&mut self.stats.relay_suppressed);
+            return;
+        }
+        if e.relays >= 2 {
+            return;
+        }
+        if !self.relay_budget.try_take(now.mono, 1) {
+            bump(&mut self.stats.relay_budget_dropped);
+            return;
+        }
+        e.relays += 1;
+        let seen = e.seen_links;
+        bump(&mut self.stats.relayed);
+        let targets: Vec<LinkId> = self
+            .peers
+            .iter()
+            .filter(|peer| seen & slot_bit(peer.slot) == 0)
+            .map(|peer| peer.link)
+            .collect();
+        for link in targets {
+            self.enqueue(link, p.frame.clone(), p.priority);
+        }
+    }
+
+    fn queued_total(&self) -> usize {
+        self.peers.iter().map(|p| p.queue.len()).sum()
+    }
+
+    /// Queues a frame on a link, applying per-link and global caps.
+    fn enqueue(&mut self, link: LinkId, frame: Arc<[u8]>, prio: Priority) -> bool {
+        let link_cap = self.config.link_queue_capacity;
+        let global_cap = self.config.global_queue_capacity;
+        {
+            let Some(peer) = self.peers.get_mut(link) else {
+                return false;
+            };
+            if peer.queue.len() >= link_cap {
+                match peer.queue.lowest_priority() {
+                    Some(low) if may_displace(low, prio) => {
+                        peer.queue.drop_oldest(low);
+                        bump(&mut self.stats.queue_dropped);
+                    }
+                    _ => {
+                        bump(&mut self.stats.queue_dropped);
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.queued_total() >= global_cap {
+            let victim = self
+                .peers
+                .iter()
+                .filter_map(|p| p.queue.lowest_priority().map(|l| (l, p.link)))
+                .max_by_key(|(l, lk)| (*l, core::cmp::Reverse(*lk)));
+            match victim {
+                Some((low, vlink)) if may_displace(low, prio) => {
+                    if let Some(vp) = self.peers.get_mut(vlink) {
+                        vp.queue.drop_oldest(low);
+                    }
+                    bump(&mut self.stats.queue_dropped);
+                }
+                _ => {
+                    bump(&mut self.stats.queue_dropped);
+                    return false;
+                }
+            }
+        }
+        let Some(peer) = self.peers.get_mut(link) else {
+            return false;
+        };
+        let was_idle = peer.queue.is_idle();
+        peer.queue.push(frame, prio);
+        if was_idle {
+            self.push_action(Action::LinkReady(link));
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Own frames
+    // ------------------------------------------------------------------
+
+    fn originate(
+        &mut self,
+        now: Now,
+        payload: Payload,
+        ttl: u8,
+        message_id: Option<MessageId>,
+        ignorable_flags: u8,
+    ) -> Result<Own, SendError> {
+        let message_id = message_id.unwrap_or_else(|| MessageId(random_nonzero_id(&mut self.rng)));
+        let pk = self.signer.public_key();
+        let sig_len = self.signer.signature_len();
+        let prio = priority(&payload);
+        let part = partition(&payload);
+        let frame = Frame {
+            ignorable_flags,
+            ttl,
+            message_id,
+            sender_key_id: KeyId::from_public_key(&pk),
+            timestamp: now.unix.0,
+            public_key: Some(pk),
+            payload,
+            signature: vec![0; sig_len],
+        };
+        let msg_type = frame.msg_type();
+        let mut bytes = frame.encode().map_err(SendError::Encode)?;
+        let region = signed_region(&bytes).map_err(|e| SendError::Encode(e.into()))?;
+        if sig_len > 0 {
+            let start = bytes.len().saturating_sub(sig_len);
+            let out = bytes.get_mut(start..).ok_or(SendError::Sign(SignError))?;
+            self.signer.sign(&region, out).map_err(SendError::Sign)?;
+        }
+        debug_assert!(bytes.len() <= MAX_FRAME_LEN);
+        Ok(Own {
+            key: DedupKey {
+                sender: frame.sender_key_id,
+                message_id,
+            },
+            frame: Arc::from(bytes),
+            digest: digest(&region),
+            msg_type,
+            ttl,
+            priority: prio,
+            partition: part,
+        })
+    }
+
+    /// Records an own relayable frame in dedup (so echoes are duplicates and
+    /// are never relayed by us) and queues it on every link.
+    fn broadcast_own(&mut self, now: Now, own: &Own) {
+        if let Some(part) = own.partition {
+            let entry = Entry {
+                digest: own.digest,
+                msg_type: own.msg_type,
+                inserted: now.mono,
+                best_ttl: own.ttl,
+                relays: 2,
+                upgraded: true,
+                dup_count: 0,
+                seen_links: 0,
+                source_slot: None,
+            };
+            let _ = self.dedup.insert(now.mono, own.key, part, entry);
+        }
+        for link in self.peers.links() {
+            self.enqueue(link, own.frame.clone(), own.priority);
+        }
+    }
+
+    fn send_hello(&mut self, now: Now, link: LinkId) {
+        let active = u8::try_from(self.sos.active_count()).unwrap_or(u8::MAX);
+        let payload = Payload::Hello(Hello {
+            proto_min: 1,
+            proto_max: 1,
+            capabilities: 0,
+            max_frame_len: u16::try_from(MAX_FRAME_LEN).unwrap_or(u16::MAX),
+            active_sos: active,
+        });
+        if let Ok(own) = self.originate(now, payload, 0, None, 0) {
+            self.enqueue(link, own.frame, Priority::Control);
+        }
+    }
+
+    fn send_heard(
+        &mut self,
+        now: Now,
+        link: LinkId,
+        sender: KeyId,
+        incident: IncidentId,
+        seq: u16,
+    ) {
+        let memory = self.config.heard_memory_per_link;
+        let Some(peer) = self.peers.get_mut(link) else {
+            return;
+        };
+        if peer.heard_sent.contains(&(sender, incident)) {
+            return;
+        }
+        if peer.heard_sent.len() >= memory {
+            peer.heard_sent.pop_front();
+        }
+        peer.heard_sent.push_back((sender, incident));
+        let payload = Payload::Ack(Ack {
+            kind: AckKind::Heard,
+            ref_sender_key_id: sender,
+            ref_message_id: incident,
+            ref_sos_seq: seq,
+        });
+        if let Ok(own) = self.originate(now, payload, 0, None, 0) {
+            self.enqueue(link, own.frame, Priority::Control);
+        }
+    }
+
+    fn sos_payload(inc_id: IncidentId, seq: u16, req: &SosRequest) -> Payload {
+        Payload::Sos(Sos {
+            incident_id: inc_id,
+            sos_seq: seq,
+            kind: req.kind,
+            people: req.people,
+            battery: req.battery,
+            location: req.location,
+        })
+    }
+
+    /// Starts an SOS incident: pins the current key until the incident is
+    /// closed, sends the first beacon, and schedules the next ones.
+    pub fn send_sos(&mut self, now: Now, req: SosRequest) -> Result<IncidentId, SendError> {
+        let now = self.observe(now);
+        if self.incident.is_some() {
+            return Err(SendError::IncidentActive);
+        }
+        let id = MessageId(random_nonzero_id(&mut self.rng));
+        let payload = Self::sos_payload(id, 0, &req);
+        let ttl = self.config.sos_ttl;
+        let own = self.originate(now, payload, ttl, Some(id), FLAG_ACK_REQUESTED)?;
+        self.broadcast_own(now, &own);
+        let next = self
+            .config
+            .beacon_offsets_ms
+            .get(1)
+            .map(|off| now.mono.saturating_add_millis(*off))
+            .unwrap_or(
+                now.mono
+                    .saturating_add_millis(self.config.beacon_interval_ms),
+            );
+        self.incident = Some(Incident {
+            id,
+            seq: 0,
+            started: now.mono,
+            beacons_sent: 1,
+            last_beacon: now.mono,
+            next_beacon: Some(next),
+            request: req,
+            last_frame: own.frame,
+            cancel: None,
+        });
+        Ok(id)
+    }
+
+    /// Changes the contents of future beacons (for example the battery level).
+    pub fn update_sos(&mut self, req: SosRequest) -> Result<(), SendError> {
+        match self.incident.as_mut() {
+            Some(inc) if inc.cancel.is_none() => {
+                inc.request = req;
+                Ok(())
+            }
+            _ => Err(SendError::NoActiveIncident),
+        }
+    }
+
+    fn send_beacon(&mut self, now: Now) -> Result<(), SendError> {
+        let Some(inc) = self.incident.as_ref() else {
+            return Ok(());
+        };
+        let seq = inc.seq.saturating_add(1);
+        let payload = Self::sos_payload(inc.id, seq, &inc.request);
+        let ttl = self.config.sos_ttl;
+        let own = self.originate(now, payload, ttl, None, FLAG_ACK_REQUESTED)?;
+        self.broadcast_own(now, &own);
+        let offsets = self.config.beacon_offsets_ms.clone();
+        let interval = self.config.beacon_interval_ms;
+        if let Some(inc) = self.incident.as_mut() {
+            inc.seq = seq;
+            inc.beacons_sent += 1;
+            inc.last_beacon = now.mono;
+            inc.last_frame = own.frame;
+            inc.next_beacon = Some(match offsets.get(inc.beacons_sent) {
+                Some(off) => inc.started.saturating_add_millis(*off),
+                None => now.mono.saturating_add_millis(interval),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cancels the active incident: stops beacons and sends SOS_CANCEL at
+    /// the configured offsets. After the last repeat the incident is closed
+    /// and the key rotates.
+    pub fn cancel_sos(&mut self, now: Now, reason: CancelReason) -> Result<(), SendError> {
+        let now = self.observe(now);
+        match self.incident.as_mut() {
+            Some(inc) if inc.cancel.is_none() => {
+                inc.next_beacon = None;
+                inc.cancel = Some(CancelState {
+                    reason,
+                    started: now.mono,
+                    sent: 0,
+                    next: Some(now.mono),
+                });
+            }
+            _ => return Err(SendError::NoActiveIncident),
+        }
+        self.send_cancel_step(now)
+    }
+
+    fn send_cancel_step(&mut self, now: Now) -> Result<(), SendError> {
+        let Some(inc) = self.incident.as_ref() else {
+            return Ok(());
+        };
+        let Some(cancel) = inc.cancel.as_ref() else {
+            return Ok(());
+        };
+        let payload = Payload::SosCancel(SosCancel {
+            incident_id: inc.id,
+            reason: cancel.reason,
+        });
+        let ttl = self.config.sos_ttl;
+        let own = self.originate(now, payload, ttl, None, 0)?;
+        self.broadcast_own(now, &own);
+        let offsets = self.config.cancel_offsets_ms.clone();
+        let mut close = false;
+        if let Some(c) = self.incident.as_mut().and_then(|i| i.cancel.as_mut()) {
+            c.sent += 1;
+            c.next = offsets
+                .get(c.sent)
+                .map(|off| c.started.saturating_add_millis(*off));
+            close = c.next.is_none();
+        }
+        if close {
+            self.incident = None;
+            self.rotate_key(now);
+        }
+        Ok(())
+    }
+
+    /// Sends a STATUS message.
+    pub fn send_status(&mut self, now: Now, req: StatusRequest) -> Result<MessageId, SendError> {
+        let now = self.observe(now);
+        let payload = Payload::Status(Status {
+            code: req.code,
+            location: req.location,
+            text: req.text,
+        });
+        let ttl = self.config.status_ttl;
+        let own = self.originate(now, payload, ttl, None, 0)?;
+        self.broadcast_own(now, &own);
+        Ok(own.key.message_id)
+    }
+
+    /// Acknowledges a received SOS as a person ("I see you").
+    pub fn send_responder_ack(&mut self, now: Now, to: SosRef) -> Result<MessageId, SendError> {
+        let now = self.observe(now);
+        let payload = Payload::Ack(Ack {
+            kind: AckKind::Responder,
+            ref_sender_key_id: to.sender,
+            ref_message_id: to.incident_id,
+            ref_sos_seq: to.sos_seq,
+        });
+        let ttl = self.config.ack_ttl;
+        let own = self.originate(now, payload, ttl, None, 0)?;
+        self.broadcast_own(now, &own);
+        Ok(own.key.message_id)
+    }
+
+    fn rotate_key(&mut self, now: Now) {
+        if self.signer.rotate(&mut self.rng).is_ok() {
+            self.key_rotated_at = now.mono;
+            bump(&mut self.stats.key_rotations);
+            for link in self.peers.links() {
+                self.send_hello(now, link);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Timers
+    // ------------------------------------------------------------------
+
+    /// Runs everything that is due at `now`.
+    pub fn handle_timeout(&mut self, now: Now) {
+        let now = self.observe(now);
+        for p in self.peers.iter_mut() {
+            p.reassembler.expire(now.mono);
+        }
+        self.dedup.expire(now.mono);
+        self.sos.expire(now.mono);
+        self.fire_relays(now);
+
+        // Own incident: beacons, then cancel repeats.
+        let (beacon_due, cancel_due) = match &self.incident {
+            Some(inc) => (
+                inc.next_beacon.is_some_and(|t| t <= now.mono),
+                inc.cancel
+                    .as_ref()
+                    .and_then(|c| c.next)
+                    .is_some_and(|t| t <= now.mono),
+            ),
+            None => (false, false),
+        };
+        if beacon_due {
+            let _ = self.send_beacon(now);
+        }
+        if cancel_due {
+            let _ = self.send_cancel_step(now);
+        }
+
+        // Key rotation only while no incident pins the key.
+        if self.incident.is_none()
+            && now.mono.saturating_millis_since(self.key_rotated_at) >= self.config.key_rotation_ms
+        {
+            self.rotate_key(now);
+        }
+
+        let interval = self.config.hello_interval_ms;
+        let idle = self.config.peer_idle_timeout_ms;
+        let mut hello_due = Vec::new();
+        let mut idle_links = Vec::new();
+        for p in self.peers.iter_mut() {
+            if p.next_hello <= now.mono {
+                p.next_hello = now.mono.saturating_add_millis(interval);
+                hello_due.push(p.link);
+            }
+            if !p.disconnect_requested && now.mono.saturating_millis_since(p.last_rx) >= idle {
+                idle_links.push(p.link);
+            }
+        }
+        for link in hello_due {
+            self.send_hello(now, link);
+        }
+        for link in idle_links {
+            self.request_disconnect(link);
+        }
+    }
+}

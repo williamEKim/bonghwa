@@ -21,6 +21,14 @@ sha2 = { version = "0.11", default-features = false }
 proptest = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 
+[[test]]
+name = "node"
+required-features = ["sim"]
+
+[[test]]
+name = "unauthenticated"
+required-features = ["sim", "unauthenticated"]
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

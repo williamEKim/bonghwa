@@ -11,7 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
-bonghwa-core = { path = ".." }
+bonghwa-core = { path = "..", features = ["sim"] }
 
 # Not part of the root workspace (cargo-fuzz builds it with nightly flags).
 [workspace]
@@ -41,6 +41,13 @@ bench = false
 [[bin]]
 name = "reassembly"
 path = "fuzz_targets/reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_inputs"
+path = "fuzz_targets/node_inputs.rs"
 test = false
 doc = false
 bench = false

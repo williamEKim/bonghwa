@@ -61,7 +61,6 @@ core/
     rng.rs                  RandomSource trait
     auth.rs                 Verifier, Signer traits; AcceptAll (unauthenticated);
                             InsecureTestVerifier (cfg(any(test, feature = "sim")))
-    identity.rs             key rotation policy (4.3)
     dedup.rs                partitioned, bounded, expiring duplicate cache
     ratelimit.rs            TokenBucket, KeyedLimiter (bounded LRU map of buckets)
     peers.rs                PeerTable: link state, buckets, reassembler, counters
@@ -184,7 +183,8 @@ Pulling per link gives backpressure: iOS (`canSendWriteWithoutResponse`, `periph
 
 CI release check (`scripts/check-release-artifacts.sh`):
 1. Build `bonghwa-core` in release mode with default features and with `unauthenticated`.
-2. Fail if the string `InsecureTestVerifier` or `InsecureTestSigner` appears in the produced `.rlib`.
+2. Fail if the `.rlib` defines a symbol (`nm --defined-only`) whose path contains `InsecureTestVerifier` or `InsecureTestSigner`, or if it contains the fixed test secret string. A plain name search on the `.rlib` is not used: rustc records the names of cfg-stripped items in rlib metadata (for "item is gated behind feature" diagnostics), so names appear even in builds without the code. The script also checks that `nm` sees the crate's own symbols.
+2a. Positive control (`--self-test`, separate CI step): run the same check with `--features sim` added, which deliberately compiles the test verifier in. The step succeeds only if that check fails.
 3. From Phase 3: fail if `cargo tree -e features` shows `bonghwa-core/sim` enabled by any non-dev dependency edge.
 
 Integration tests in `core/tests/` are not `cfg(test)` for the library, so tests that need the test verifier declare `required-features = ["sim"]`.
@@ -250,7 +250,7 @@ Defaults:
 | Old private key retention | erased at rotation | Nothing needs to sign with it afterwards. |
 | STATUS and HEARD during an incident | signed with the pinned incident key | Avoids linking a fresh key to the incident key by timing. |
 
-Core owns the policy (`identity.rs`) and calls `Signer::rotate`. The platform owns key generation and storage (Phase 2). In Phase 1, `NullSigner` and `InsecureTestSigner` generate 32 random bytes as a stand-in public key.
+Core owns the policy (in `node.rs`; a separate `identity.rs` was not needed in step 2) and calls `Signer::rotate`. The platform owns key generation and storage (Phase 2). In Phase 1, `NullSigner` and `InsecureTestSigner` generate 32 random bytes as a stand-in public key.
 
 Pairing rules:
 - `SOS_CANCEL` is accepted for an incident only if `sender_key_id` equals the incident's key and `incident_id` matches. In the authenticated build the signature binds it to that key.
@@ -453,7 +453,7 @@ Written as `docs/THREAT_MODEL.md`. It states explicitly that signatures prove in
 Each step is a separate commit. Work stops after step 1 for review of the wire format and test vectors.
 
 1. `wire` and `frag` modules, `limits`, `ids`, `time`, `error`; test vectors; fuzz targets `frame_decode`, `payload_decode`, `link_pdu_decode`, `reassembly`; CI workflow, `deny.toml`, release check script.
-2. `auth`, `identity`, `dedup`, `ratelimit`, `queue`, `sos`, `peers`, `relay`, `node`; fuzz target `node_inputs`.
+2. `auth`, `dedup`, `ratelimit`, `queue`, `sos`, `peers`, `relay`, `node`; fuzz target `node_inputs`.
 3. `sim` and scenarios S1-S19.
 
 ---

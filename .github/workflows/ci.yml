@@ -72,7 +72,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: ./scripts/check-release-artifacts.sh
+      - name: Release builds contain no test verifier/signer
+        run: ./scripts/check-release-artifacts.sh
+      - name: Positive control (a build with the test verifier must fail the check)
+        run: ./scripts/check-release-artifacts.sh --self-test
 
   fuzz-build:
     runs-on: ubuntu-latest
