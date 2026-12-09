@@ -195,6 +195,8 @@ pub struct NodeStats {
     pub duplicates: u64,
     /// Different frames reusing a seen `(sender_key_id, message_id)`.
     pub id_conflicts: u64,
+    /// Signature verifications performed (valid or not).
+    pub verifications: u64,
     /// Failed verification.
     pub invalid_signature: u64,
     /// Outside the freshness window.
@@ -745,6 +747,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             return;
         }
 
+        bump(&mut self.stats.verifications);
         if self.verifier.verify(&frame, &region) == Verdict::Invalid {
             if let Some(p) = self.peers.get_mut(link) {
                 bump(&mut p.stats.invalid_signature);
@@ -1005,6 +1008,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     }
 
     fn handle_link_local(&mut self, now: Now, link: LinkId, frame: &Frame, region: &[u8]) {
+        bump(&mut self.stats.verifications);
         if self.verifier.verify(frame, region) == Verdict::Invalid {
             if let Some(p) = self.peers.get_mut(link) {
                 bump(&mut p.stats.invalid_signature);

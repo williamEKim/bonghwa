@@ -1,6 +1,6 @@
-//! Simulator sweeps S20-S22 (`docs/SIMULATOR.md`). Prints Markdown tables.
+//! Simulator sweeps (`docs/SIMULATOR.md`). Prints Markdown tables.
 //!
-//! `cargo run --release --features sim --example sim_report [s20|s21|s22]`
+//! `cargo run --release --features sim --example sim_report [s17m|s20|s21|s21m|s22]`
 
 use bonghwa_core::IncidentId;
 use bonghwa_core::LateSos;
@@ -25,6 +25,60 @@ fn mean(v: &[f64]) -> f64 {
     } else {
         v.iter().sum::<f64>() / v.len() as f64
     }
+}
+
+/// Mean and half-width of a 95 % confidence interval (normal
+/// approximation over independent runs).
+fn ci95(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    if v.len() < 2 {
+        return (mean(v), 0.0);
+    }
+    let m = mean(v);
+    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0);
+    (m, 1.96 * (var / n).sqrt())
+}
+
+/// Wilson 95 % interval for `k` successes out of `n`.
+fn wilson(k: u64, n: u64) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let (k, n, z) = (k as f64, n as f64, 1.96f64);
+    let p = k / n;
+    let d = 1.0 + z * z / n;
+    let c = (p + z * z / (2.0 * n)) / d;
+    let h = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / d;
+    ((c - h).max(0.0), (c + h).min(1.0))
+}
+
+fn fmt_ci(v: &[f64]) -> String {
+    let (m, h) = ci95(v);
+    format!("{m:.3} ± {h:.3}")
+}
+
+fn fmt_rate(k: u64, n: u64) -> String {
+    let (lo, hi) = wilson(k, n);
+    format!("{k}/{n} [{lo:.2}, {hi:.2}]")
+}
+
+/// Re-displays: `SosReceived` events beyond the first per (node, incident).
+fn redisplays(sim: &Sim) -> u64 {
+    sim.receptions
+        .values()
+        .map(|r| u64::from(r.events.saturating_sub(1)))
+        .sum()
+}
+
+/// Honest sends per (from, to, frame): how many triples exceed 2, the
+/// worst, and total sends per distinct frame id.
+fn send_profile(sim: &Sim) -> (u64, u32, f64) {
+    let over = sim.frame_sends.values().filter(|c| **c > 2).count() as u64;
+    let worst = sim.frame_sends.values().copied().max().unwrap_or(0);
+    let ids: std::collections::BTreeSet<[u8; 16]> =
+        sim.frame_sends.keys().map(|(_, _, k)| *k).collect();
+    let total: u64 = sim.frame_sends.values().map(|c| u64::from(*c)).sum();
+    (over, worst, total as f64 / ids.len().max(1) as f64)
 }
 
 fn fmt_opt(v: Option<u64>) -> String {
@@ -178,6 +232,149 @@ fn s21() {
                 rejects as f64 / runs as f64,
                 store_rejects as f64 / runs as f64,
                 drops as f64 / runs as f64,
+            );
+        }
+    }
+    println!();
+}
+
+// ---------------------------------------------------------------------
+// S17m and S21m: multi-seed versions for before/after comparisons
+// ---------------------------------------------------------------------
+
+const MSEEDS: u64 = 20;
+
+fn s17m() {
+    println!("### S17m: key-churn spam devices, multi-seed\n");
+    println!(
+        "As S17 (20 nodes, random graph of average degree 4; each device runs a key-churning SOS spammer and a STATUS spammer, 5 frames per 100 ms each, next to three honest nodes; genuine SOS from node 19 at 60 s; run 5 min). The topology and all randomness change with the seed. Delivery: share of honest nodes within 9 hops that displayed the genuine SOS; mean ± 95 % CI over {MSEEDS} seeds. Full: seeds where every such node got it (Wilson 95 %). Verify/node: signature verifications per honest node. Re-displays: extra `SosReceived` events for an incident already shown at that node (spam included), per run. Sends >2: (node, link, frame) triples sent more than twice, per run.\n"
+    );
+    println!(
+        "| Devices | Delivery | Full | Verify/node | Relayed/node | Re-displays | Sends >2 | Worst sends | Sends/frame |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for devices in [1usize, 5] {
+        let mut deliv = Vec::new();
+        let mut full = 0;
+        let (mut ver, mut rel, mut redisp, mut over, mut worst, mut spf) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0u32,
+            Vec::new(),
+        );
+        for seed in 0..MSEEDS {
+            let seed = 17_000 + seed;
+            let n = 20;
+            let mut sim = Sim::new(SimParams::new(seed), n);
+            sim.track_frames = true;
+            let mut rng = adversary_rng(seed, 0);
+            let edges = topology::random_degree(n, 4, &mut rng);
+            sim.apply_topology(&edges);
+            for d in 0..devices {
+                for (k, kind) in [SpamKind::Sos, SpamKind::Status].into_iter().enumerate() {
+                    let s = Spammer::new(
+                        kind,
+                        true,
+                        5,
+                        100,
+                        adversary_rng(seed, (d * 2 + k) as u64 + 1),
+                    );
+                    let a = sim.add_adversary(Box::new(s));
+                    for j in 0..3 {
+                        sim.in_range_at(a, (d * 3 + j) % n, 0);
+                    }
+                }
+            }
+            sim.at(60_000, Script::SendSos(n - 1, sos_request()));
+            sim.run_until(60_000 + 5 * MIN);
+            let id = incident(&sim, n - 1);
+            let dist = topology::hops(n, &edges, n - 1);
+            let honest: Vec<usize> = (0..n - 1).filter(|i| dist[*i] <= 9).collect();
+            let got = honest
+                .iter()
+                .filter(|i| sim.received(**i, id).is_some())
+                .count();
+            deliv.push(got as f64 / honest.len().max(1) as f64);
+            full += u64::from(got == honest.len());
+            let st: Vec<_> = (0..n).map(|i| sim.node(i).unwrap().stats()).collect();
+            ver.push(st.iter().map(|s| s.verifications as f64).sum::<f64>() / n as f64);
+            rel.push(st.iter().map(|s| s.relayed as f64).sum::<f64>() / n as f64);
+            redisp.push(redisplays(&sim) as f64);
+            let (o, w, f) = send_profile(&sim);
+            over.push(o as f64);
+            worst = worst.max(w);
+            spf.push(f);
+        }
+        println!(
+            "| {devices} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {worst} | {:.2} |",
+            fmt_ci(&deliv),
+            fmt_rate(full, MSEEDS),
+            mean(&ver),
+            mean(&rel),
+            mean(&redisp),
+            mean(&over),
+            mean(&spf),
+        );
+    }
+    println!();
+}
+
+fn s21m() {
+    println!("### S21m: store-filling spammer, multi-seed\n");
+    println!(
+        "As S21 (line V(0) - M(1) - X(2); key-churn SOS spam devices at 2/s each from 5 s; V sends at 10 min and dies 70 s later; late node L links to X at 12 min; read at 13 min). {MSEEDS} seeds; rates with Wilson 95 % intervals. Verify X: signature verifications at X. Re-displays: extra `SosReceived` events per run over all nodes.\n"
+    );
+    println!(
+        "| Spam path | Devices | X displayed genuine | X stored genuine | L received | Verify X | X relayed | Re-displays | Sends >2 | Worst sends |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    for via_m in [true, false] {
+        for devices in [1usize, 4, 5] {
+            let (mut shown, mut stored, mut late) = (0, 0, 0);
+            let (mut ver, mut rel, mut redisp, mut over) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut worst = 0u32;
+            for seed in 0..MSEEDS {
+                let seed = 21_000 + seed;
+                let mut sim = Sim::new(SimParams::new(seed), 4);
+                sim.track_frames = true;
+                sim.apply_topology(&topology::line(3));
+                for d in 0..devices {
+                    let mut s =
+                        Spammer::new(SpamKind::Sos, true, 1, 500, adversary_rng(seed, d as u64));
+                    s.start_ms = 5_000;
+                    let a = sim.add_adversary(Box::new(s));
+                    sim.in_range_at(a, if via_m { 1 } else { 2 }, 0);
+                }
+                sim.at(10 * MIN, Script::SendSos(0, sos_request()));
+                sim.at(10 * MIN + 70_000, Script::Kill(0));
+                sim.in_range_at(2, 3, 12 * MIN);
+                sim.run_until(13 * MIN);
+                let id = incident(&sim, 0);
+                let key = sim.incidents[&id].1;
+                let x = sim.node(2).unwrap();
+                shown += u64::from(sim.received(2, id).is_some());
+                stored += u64::from(x.has_stored_sos(key, id));
+                late += u64::from(sim.received(3, id).is_some());
+                ver.push(x.stats().verifications as f64);
+                rel.push(x.stats().relayed as f64);
+                redisp.push(redisplays(&sim) as f64);
+                let (o, w, _) = send_profile(&sim);
+                over.push(o as f64);
+                worst = worst.max(w);
+            }
+            println!(
+                "| {} | {devices} | {} | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {worst} |",
+                if via_m { "via M" } else { "own link" },
+                fmt_rate(shown, MSEEDS),
+                fmt_rate(stored, MSEEDS),
+                fmt_rate(late, MSEEDS),
+                mean(&ver),
+                mean(&rel),
+                mean(&redisp),
+                mean(&over),
             );
         }
     }
@@ -408,11 +605,17 @@ fn main() {
     let which = std::env::args().nth(1);
     let all = which.is_none();
     let is = |s: &str| all || which.as_deref() == Some(s);
+    if is("s17m") {
+        s17m();
+    }
     if is("s20") {
         s20();
     }
     if is("s21") {
         s21();
+    }
+    if is("s21m") {
+        s21m();
     }
     if is("s22") {
         s22();
