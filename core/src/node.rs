@@ -20,7 +20,8 @@ use crate::peers::{LinkId, LinkRejected, LinkRole, PeerTable};
 use crate::queue::{Priority, may_displace};
 use crate::ratelimit::{KeyedLimiter, TokenBucket};
 use crate::relay::{
-    Freshness, digest, freshness, is_critical_class, max_ttl, origin_class, partition, priority,
+    Freshness, MAX_RELAYS_PER_FRAME, digest, freshness, is_critical_class, max_ttl, origin_class,
+    partition, priority,
 };
 use crate::rng::{RandomSource, random_in, random_nonzero_id};
 use crate::sos::{Offer, SosKey, SosStore, StoredBeacon};
@@ -779,7 +780,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             p.frame = with_ttl(bytes, eff_ttl - 1);
             return;
         }
-        if e.upgraded || e.relays >= 2 || eff_ttl == 0 {
+        if e.upgraded || e.relays >= MAX_RELAYS_PER_FRAME || eff_ttl == 0 {
             return;
         }
         e.upgraded = true;
@@ -1098,7 +1099,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             bump(&mut self.stats.relay_suppressed);
             return;
         }
-        if e.relays >= 2 {
+        if e.relays >= MAX_RELAYS_PER_FRAME {
             return;
         }
         if !self.relay_budget.try_take(now.mono, 1) {
@@ -1233,7 +1234,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 msg_type: own.msg_type,
                 inserted: now.mono,
                 best_ttl: own.ttl,
-                relays: 2,
+                relays: MAX_RELAYS_PER_FRAME,
                 upgraded: true,
                 dup_count: 0,
                 seen_links: 0,

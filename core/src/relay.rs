@@ -6,13 +6,21 @@ use crate::dedup::{Digest, Partition};
 use crate::queue::Priority;
 use crate::wire::{AckKind, Payload};
 
+/// TTL clamp for SOS, SOS_CANCEL, and ACK/RESPONDER.
+pub const MAX_TTL_CRITICAL: u8 = 12;
+/// TTL clamp for STATUS.
+pub const MAX_TTL_STATUS: u8 = 6;
+/// A node relays one frame at most this many times: the first relay and
+/// one TTL-upgrade re-relay (`docs/PHASE1_DESIGN.md` section 5.1).
+pub const MAX_RELAYS_PER_FRAME: u8 = 2;
+
 /// Maximum TTL a relay accepts for this payload; larger values are clamped.
 /// Link-local payloads have 0.
 pub fn max_ttl(payload: &Payload) -> u8 {
     match payload {
-        Payload::Sos(_) | Payload::SosCancel(_) => 12,
-        Payload::Ack(a) if a.kind == AckKind::Responder => 12,
-        Payload::Status(_) => 6,
+        Payload::Sos(_) | Payload::SosCancel(_) => MAX_TTL_CRITICAL,
+        Payload::Ack(a) if a.kind == AckKind::Responder => MAX_TTL_CRITICAL,
+        Payload::Status(_) => MAX_TTL_STATUS,
         Payload::Hello(_) | Payload::Ack(_) => 0,
     }
 }
