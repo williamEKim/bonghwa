@@ -726,3 +726,85 @@ fn time_jump_does_not_burst_beacons_or_cancels() {
     node.handle_timeout(now_at(later + 60_000));
     assert!(node.active_incident().is_none());
 }
+
+/// A STATUS or SOS frame signed by a fresh key.
+fn churn_frame(rng: &mut SplitMix64, now: Now, sos: bool) -> Vec<u8> {
+    use bonghwa_core::rng::RandomSource;
+    let signer = InsecureTestSigner::new(rng);
+    let mut id = [0u8; 8];
+    rng.fill(&mut id);
+    id[0] |= 1;
+    let payload = if sos {
+        Payload::Sos(bonghwa_core::wire::Sos {
+            incident_id: MessageId(id),
+            sos_seq: 0,
+            kind: SosKind::TRAPPED,
+            people: 1,
+            battery: 50,
+            location: None,
+        })
+    } else {
+        Payload::Status(bonghwa_core::wire::Status {
+            code: StatusCode::HAZARD,
+            location: None,
+            text: None,
+        })
+    };
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 3,
+        message_id: MessageId(id),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: now.unix.0,
+        public_key: None,
+        payload,
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+#[test]
+fn full_event_queue_drops_status_before_sos_and_reports_it() {
+    let config = Config {
+        max_pending_events: 8,
+        ..Config::default()
+    };
+    let mut rng = SplitMix64::new(5);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let mut node = Node::new(config, now_at(0), rng.clone(), InsecureTestVerifier, signer).unwrap();
+    node.link_up(now_at(0), LinkId(1), WRITE_LEN, LinkRole::Central)
+        .unwrap();
+    let mut t = 1_000;
+    let mut fid = 0u8;
+    let send = |node: &mut TestNode, rng: &mut SplitMix64, t: u64, sos: bool, fid: &mut u8| {
+        *fid = fid.wrapping_add(1);
+        let f = churn_frame(rng, now_at(t), sos);
+        node.handle_pdu(now_at(t), LinkId(1), &pdu_of(&f, *fid));
+    };
+    // Three SOS, then 40 STATUS (spaced to stay within the link budgets),
+    // with nobody polling.
+    for _ in 0..3 {
+        send(&mut node, &mut rng, t, true, &mut fid);
+        t += 300;
+    }
+    for _ in 0..40 {
+        send(&mut node, &mut rng, t, false, &mut fid);
+        t += 300;
+    }
+    let d = node.dropped_events();
+    assert_eq!(d.sos, 0);
+    assert!(d.low >= 32, "{d:?}");
+    assert_eq!(node.stats().events_dropped, d.total());
+    let events: Vec<AppEvent> = core::iter::from_fn(|| node.poll_event()).collect();
+    assert_eq!(sos_events(&events).len(), 3);
+    let marker: u64 = events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::EventsDropped { count } => Some(*count),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(marker, d.total());
+    // The SOS list can be rebuilt from the store.
+    assert_eq!(node.stored_sos(now_at(t)).len(), 3);
+}

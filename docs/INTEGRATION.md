@@ -14,7 +14,12 @@ Rules for apps that embed Bonghwa. They follow from `docs/THREAT_MODEL.md`. This
 - Show a received SOS as "reported by a nearby device", with the age of the beacon and the reported location accuracy. Do not label it "verified" or "confirmed", even when the signature is valid. A valid signature does not mean the emergency is real.
 - If an event carries `clock_suspect`, show that the sender's time may be wrong.
 - **Bound the list of received SOS the app shows and keeps.** Core does not keep a display list. It emits `SosReceived` for every new or newer beacon, including beacons the SOS store refused because a link's quota or the store was full. A key-churning sender can create a new "incident" per frame, up to the per-link critical frame budget (4 per second per link by default). Keep at most a fixed number of incidents (for example 64, the SOS store capacity), evict the oldest by last update, and group by `(sender, incident_id)`.
-- Poll events promptly. Core keeps at most `max_pending_events` (1024) events and drops the oldest when the app falls behind, so under a flood an unpolled genuine SOS event can be lost.
+- Poll events promptly. Core keeps at most `max_pending_events` (1024) events. When the app falls behind it drops STATUS and ACK events first, then link-count events, and SOS and SOS_CANCEL events last (oldest first within a class). `PeersChanged` is coalesced to the latest count.
+- **Handle `AppEvent::EventsDropped { count }`.** It means `count` events were lost since the last such marker; the per-class totals are in `Node::dropped_events()`. On receiving it:
+  1. Rebuild the SOS list from `Node::stored_sos(now)`: add incidents that are missing, update the ones that are older there. Do not remove incidents the app shows that are absent from the snapshot only because of this; they expire by age as usual.
+  2. If `dropped_events().sos` grew, show a non-blocking notice that some SOS updates may have been missed while the app was busy.
+  3. STATUS and ACK events are not recoverable. Do not show "no messages" as a fact after a drop.
+- Group `AckReceived` and `StatusReceived` by `(sender or from, incident or content)` and ignore repeats. Under spam, dedup entries are evicted early and a replayed ACK or STATUS can be delivered again (`docs/THREAT_MODEL.md`, Replay).
 - `first_hop` and `Node::peer_key` come from HELLO, which is not bound to the link before Phase 2 (`docs/THREAT_MODEL.md`, HELLO replay). They may be shown as hints ("probably a direct neighbor") but must not drive any trust, blocking, or safety decision.
 
 ## Acknowledgments

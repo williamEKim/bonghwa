@@ -117,7 +117,8 @@ pub struct Config {
     pub ack_ttl: u8,
     /// Incidents remembered per link for which HEARD was already sent.
     pub heard_memory_per_link: usize,
-    /// Pending application events kept before the oldest is dropped.
+    /// Pending application events kept before events are dropped (STATUS
+    /// and ACK first, SOS last; `AppEvent::EventsDropped` reports drops).
     pub max_pending_events: usize,
 }
 

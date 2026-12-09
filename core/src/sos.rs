@@ -366,6 +366,20 @@ impl SosStore {
         out
     }
 
+    /// Active (not cancelled) beacons with a timestamp within `past_s` of
+    /// `now_unix`, in key order.
+    pub fn active(&self, now_unix: u32, past_s: u32) -> Vec<(SosKey, StoredBeacon)> {
+        self.map
+            .iter()
+            .filter_map(|(k, s)| match &s.state {
+                State::Active(b) if b.timestamp.saturating_add(past_s) >= now_unix => {
+                    Some((*k, b.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Detaches entries from a slot whose link went down.
     pub fn forget_slot(&mut self, slot: u8) {
         let bit = slot_bit(slot);

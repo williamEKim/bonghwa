@@ -13,6 +13,7 @@ use crate::auth::{SignError, Signer, Verdict, Verifier};
 use crate::config::{Config, ConfigError, Rate};
 use crate::dedup::{DedupCache, DedupKey, Digest, Entry, InsertError, Partition, slot_bit};
 use crate::error::EncodeError;
+use crate::events::{DroppedEvents, EventQueue};
 use crate::frag::Push;
 use crate::ids::{IncidentId, KeyId, MessageId};
 use crate::limits::MAX_FRAME_LEN;
@@ -112,11 +113,36 @@ pub enum AppEvent {
         /// Link it arrived on.
         link: LinkId,
     },
-    /// The number of links changed.
+    /// The number of links changed. Only the latest is kept while unpolled.
     PeersChanged {
         /// Links now up.
         count: usize,
     },
+    /// The application did not poll in time and `count` events were
+    /// dropped since the last such marker (STATUS and ACK first, SOS and
+    /// SOS_CANCEL last). Resynchronize the SOS list from
+    /// [`Node::stored_sos`] (`docs/INTEGRATION.md`). At most one marker is
+    /// pending; it is not counted against `max_pending_events`.
+    EventsDropped {
+        /// Events dropped.
+        count: u64,
+    },
+}
+
+/// An SOS this node holds, for rebuilding the application's SOS list
+/// (after `AppEvent::EventsDropped` or an app restart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredSos {
+    /// Sender key id.
+    pub sender: KeyId,
+    /// Incident id.
+    pub incident_id: IncidentId,
+    /// Latest beacon contents.
+    pub sos: Sos,
+    /// Sender timestamp of that beacon.
+    pub timestamp: u32,
+    /// Seconds between the timestamp and the local wall clock.
+    pub age_s: u32,
 }
 
 /// Contents of an SOS to send.
@@ -221,7 +247,8 @@ pub struct NodeStats {
     pub upgrades: u64,
     /// Frames dropped from or refused by full queues.
     pub queue_dropped: u64,
-    /// Events dropped because the application did not poll.
+    /// Events dropped because the application did not poll (all classes;
+    /// see [`Node::dropped_events`]).
     pub events_dropped: u64,
     /// Calls whose monotonic time went backwards.
     pub clock_regressions: u64,
@@ -379,7 +406,7 @@ pub struct Node<R, V, S> {
     pending: BTreeMap<DedupKey, PendingRelay>,
     timers: BTreeSet<(Instant, DedupKey)>,
     actions: VecDeque<Action>,
-    events: VecDeque<AppEvent>,
+    events: EventQueue,
     stats: NodeStats,
     #[cfg(feature = "sim")]
     late: LateSos,
@@ -419,7 +446,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             pending: BTreeMap::new(),
             timers: BTreeSet::new(),
             actions: VecDeque::new(),
-            events: VecDeque::new(),
+            events: EventQueue::new(config.max_pending_events),
             stats: NodeStats::default(),
             #[cfg(feature = "sim")]
             late: LateSos::Off,
@@ -433,7 +460,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         };
         node.signer.rotate(&mut node.rng).map_err(NodeError::Sign)?;
         if cfg!(feature = "unauthenticated") || !node.verifier.authenticates() {
-            node.events.push_back(AppEvent::InsecureBuild);
+            node.events.push(AppEvent::InsecureBuild);
         }
         Ok(node)
     }
@@ -454,7 +481,15 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
 
     /// Counters.
     pub fn stats(&self) -> NodeStats {
-        self.stats
+        NodeStats {
+            events_dropped: self.events.dropped().total(),
+            ..self.stats
+        }
+    }
+
+    /// Events dropped because the application did not poll, per class.
+    pub fn dropped_events(&self) -> DroppedEvents {
+        self.events.dropped()
     }
 
     /// Dedup counters.
@@ -466,6 +501,29 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// will be offered to new links).
     pub fn has_stored_sos(&self, sender: KeyId, incident: IncidentId) -> bool {
         self.sos.has_active(&SosKey { sender, incident })
+    }
+
+    /// Active SOS incidents held in memory (cancelled ones excluded), for
+    /// rebuilding the application's SOS list. Only beacons this node stored
+    /// are listed.
+    pub fn stored_sos(&self, now: Now) -> Vec<StoredSos> {
+        self.sos
+            .active(now.unix.0, self.config.freshness_past_s)
+            .into_iter()
+            .filter_map(|(k, b)| {
+                let frame = Frame::decode(&b.frame).ok()?;
+                let Payload::Sos(sos) = frame.payload else {
+                    return None;
+                };
+                Some(StoredSos {
+                    sender: k.sender,
+                    incident_id: k.incident,
+                    sos,
+                    timestamp: b.timestamp,
+                    age_s: now.unix.0.saturating_sub(b.timestamp),
+                })
+            })
+            .collect()
     }
 
     /// SOS store counters.
@@ -534,11 +592,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     }
 
     fn push_event(&mut self, e: AppEvent) {
-        if self.events.len() >= self.config.max_pending_events {
-            self.events.pop_front();
-            bump(&mut self.stats.events_dropped);
-        }
-        self.events.push_back(e);
+        self.events.push(e);
     }
 
     fn push_action(&mut self, a: Action) {
@@ -567,7 +621,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
 
     /// Next application event.
     pub fn poll_event(&mut self) -> Option<AppEvent> {
-        self.events.pop_front()
+        self.events.pop()
     }
 
     /// Writes the next PDU for `link` into `buf` and returns its length.
