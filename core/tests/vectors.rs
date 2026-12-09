@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use bonghwa_core::DecodeError;
 use bonghwa_core::frag::{Push, Reassembler, fragment};
 use bonghwa_core::time::Instant;
-use bonghwa_core::wire::{Frame, LinkPdu, Location, Payload, signed_region};
+use bonghwa_core::wire::{Frame, LinkPdu, Location, Payload, Text, signed_region};
 use common::*;
 use serde_json::{Value, json};
 
@@ -99,12 +99,50 @@ fn error_json(e: &DecodeError) -> Value {
 
 fn valid(name: &str, description: &str, frame: Frame) -> Value {
     let bytes = frame.encode().unwrap();
-    json!({
+    let mut v = json!({
         "name": name,
         "description": description,
         "hex": hex(&bytes),
-        "expect": { "ok": frame_json(&frame, &bytes) },
-    })
+    });
+    if !frame.signature.is_empty() {
+        v["signature_is_placeholder"] = json!(true);
+    }
+    v["expect"] = json!({ "ok": frame_json(&frame, &bytes) });
+    v
+}
+
+/// Like [`invalid`], and also asserts the reported error, so that a change in
+/// validation order fails here and not only in the golden-file comparison.
+fn invalid_as(
+    name: &str,
+    description: &str,
+    bytes: Vec<u8>,
+    code: &str,
+    field: Option<&str>,
+) -> Value {
+    let err = Frame::decode(&bytes).expect_err(name);
+    assert_eq!(
+        (err.code(), err.field().map(|f| f.name())),
+        (code, field),
+        "{name}"
+    );
+    invalid(name, description, bytes)
+}
+
+/// Marks a vector whose input contains 0x5a filler in place of a signature.
+fn placeholder(mut v: Value) -> Value {
+    let expect = v["expect"].take();
+    v["signature_is_placeholder"] = json!(true);
+    v["expect"] = expect;
+    v
+}
+
+fn status_with_text(text: &str) -> Frame {
+    let mut f = status_code_only();
+    if let Payload::Status(s) = &mut f.payload {
+        s.text = Some(Text::new(text).unwrap());
+    }
+    f
 }
 
 fn invalid(name: &str, description: &str, bytes: Vec<u8>) -> Value {
@@ -295,11 +333,11 @@ fn build_frame_vectors() -> Value {
     for len in [32u8, 63, 65] {
         let mut r = good.clone();
         r.signature = vec![0x5a; usize::from(len)];
-        v.push(invalid(
+        v.push(placeholder(invalid(
             &format!("signature_len_{len}"),
             "signature_len must be 0 or 64.",
             r.bytes(),
-        ));
+        )));
     }
     let mut r = Raw::new(0x04, 4, vec![0; 193]);
     r.payload_len = Some(193);
@@ -318,6 +356,24 @@ fn build_frame_vectors() -> Value {
         })
         .bytes(),
     ));
+    for (name, ty, len, key) in [
+        ("sos_payload_len_26", 0x02u8, 26usize, true),
+        ("sos_cancel_payload_len_10", 0x03, 10, true),
+        ("status_payload_len_135", 0x04, 135, false),
+        ("ack_payload_len_20", 0x05, 20, false),
+    ] {
+        let mut r = Raw::new(ty, 0, vec![0; len]);
+        if key {
+            r = r.with_key(&PK_A);
+        }
+        v.push(invalid_as(
+            name,
+            "One byte above the per-type maximum payload length; rejected from the header alone.",
+            r.bytes(),
+            "payload_too_long",
+            None,
+        ));
+    }
     let mut r = good.clone();
     r.flags = 0x01;
     v.push(invalid(
@@ -335,17 +391,181 @@ fn build_frame_vectors() -> Value {
     let mut r = good.clone();
     r.signature = vec![0x5a; 63];
     r.signature_len = Some(64);
-    v.push(invalid(
+    v.push(placeholder(invalid(
         "signature_truncated",
         "signature_len 64 but only 63 bytes present.",
         r.bytes(),
-    ));
+    )));
     let mut b = status_max().encode().unwrap();
     b.resize(316, 0);
-    v.push(invalid(
+    v.push(placeholder(invalid(
         "over_max_frame_len",
         "316 bytes, above MAX_FRAME_LEN.",
         b,
+    )));
+
+    // --- validation order: each input breaks two rules ---------------------
+    // See spec/WIRE_FORMAT.md, "Validation order".
+    let mut b = vec![0x02];
+    b.resize(316, 0);
+    v.push(invalid_as(
+        "order_length_before_version",
+        "316 bytes starting with version 2: the total length is checked first.",
+        b,
+        "length_mismatch",
+        None,
+    ));
+    v.push(invalid_as(
+        "order_version_before_truncation",
+        "1-byte input with version 2: version is checked as soon as it is read.",
+        vec![0x02],
+        "unsupported_version",
+        None,
+    ));
+    let mut r = good.clone();
+    r.flags = 0x02;
+    r.msg_type = 0x06;
+    v.push(invalid_as(
+        "order_critical_flags_before_type",
+        "Unknown critical flag and unknown type: flags are checked first.",
+        r.bytes(),
+        "unknown_critical_flags",
+        None,
+    ));
+    v.push(invalid_as(
+        "order_type_before_truncation",
+        "3-byte input with unknown type 0x06.",
+        vec![0x01, 0x00, 0x06],
+        "unknown_type",
+        None,
+    ));
+    let mut b = Raw::new(0x01, 1, hello_payload(1, 1, 315, 0)).bytes();
+    b.truncate(20);
+    v.push(invalid_as(
+        "order_truncation_before_hello_ttl",
+        "HELLO with ttl 1, cut inside the header: the full header is read before ttl is checked.",
+        b,
+        "truncated",
+        None,
+    ));
+    let mut r = Raw::new(0x01, 1, hello_payload(1, 1, 315, 0));
+    r.message_id = [0; 8];
+    v.push(invalid_as(
+        "order_hello_ttl_before_message_id",
+        "HELLO with ttl 1 and all-zero message_id.",
+        r.bytes(),
+        "ttl_not_zero",
+        None,
+    ));
+    let mut r = good.clone();
+    r.message_id = [0; 8];
+    r.sender_key_id = [0; 8];
+    v.push(invalid_as(
+        "order_message_id_before_sender_key_id",
+        "Both ids all-zero.",
+        r.bytes(),
+        "zero_id",
+        Some("message_id"),
+    ));
+    let mut r = good.clone();
+    r.sender_key_id = [0; 8];
+    r.signature_len = Some(63);
+    v.push(invalid_as(
+        "order_sender_key_id_before_signature_len",
+        "All-zero sender_key_id and signature_len 63.",
+        r.bytes(),
+        "zero_id",
+        Some("sender_key_id"),
+    ));
+    let mut r = good.clone();
+    r.signature_len = Some(63);
+    r.payload_len = Some(193);
+    v.push(invalid_as(
+        "order_signature_len_before_payload_len",
+        "signature_len 63 and payload_len 193.",
+        r.bytes(),
+        "invalid_signature_len",
+        None,
+    ));
+    let mut r = Raw::new(0x04, 4, vec![]);
+    r.payload_len = Some(193);
+    v.push(invalid_as(
+        "order_payload_len_before_truncation",
+        "payload_len 193 with no payload bytes present.",
+        r.bytes(),
+        "payload_too_long",
+        None,
+    ));
+    let mut r = Raw::new(0x02, 8, sos_payload(MID_1.0, 101, 0, &[])).with_key(&PK_A);
+    r.signature = vec![0x5a; 10];
+    r.signature_len = Some(64);
+    v.push(placeholder(invalid_as(
+        "order_truncation_before_payload",
+        "Signature cut short and invalid battery in the payload: lengths are checked before the payload is decoded.",
+        r.bytes(),
+        "truncated",
+        None,
+    )));
+    let mut b = Raw::new(0x02, 8, sos_payload(MID_1.0, 101, 0, &[]))
+        .with_key(&PK_A)
+        .bytes();
+    b.push(0);
+    v.push(invalid_as(
+        "order_trailing_before_payload",
+        "Trailing byte and invalid battery.",
+        b,
+        "length_mismatch",
+        None,
+    ));
+    v.push(invalid_as(
+        "order_payload_before_missing_key",
+        "SOS without key and with battery 101: payload errors come before the key rules.",
+        Raw::new(0x02, 8, sos_payload(MID_1.0, 101, 0, &[])).bytes(),
+        "out_of_range",
+        Some("battery"),
+    ));
+    let mut r = Raw::new(0x05, 1, ack_payload(1, kid(&PK_A).0, MID_1.0)).with_key(&PK_A);
+    r.sender_key_id = kid(&PK_B).0;
+    v.push(invalid_as(
+        "order_key_id_before_heard_ttl",
+        "ACK/HEARD with mismatched key id and ttl 1.",
+        r.bytes(),
+        "key_id_mismatch",
+        None,
+    ));
+    v.push(invalid_as(
+        "order_payload_fields_in_wire_order",
+        "SOS with all-zero incident_id and battery 101: incident_id comes first.",
+        Raw::new(0x02, 8, sos_payload([0; 8], 101, 0, &[]))
+            .with_key(&PK_A)
+            .bytes(),
+        "zero_id",
+        Some("incident_id"),
+    ));
+    v.push(invalid_as(
+        "order_hello_field_checks",
+        "HELLO with proto_min 0, max_frame_len 314, reserved 1: proto_version first.",
+        Raw::new(0x01, 0, hello_payload(0, 1, 314, 1)).bytes(),
+        "out_of_range",
+        Some("proto_version"),
+    ));
+    let mut p = hello_payload(0, 1, 314, 1);
+    p.pop();
+    v.push(invalid_as(
+        "order_hello_truncation_before_fields",
+        "7-byte HELLO payload with proto_min 0: all HELLO fields are read before they are checked.",
+        Raw::new(0x01, 0, p).bytes(),
+        "truncated",
+        None,
+    ));
+    let mut p = vec![0u8, 0x05];
+    p.extend_from_slice(&location_bytes(900_000_001, 0, 0, 0));
+    v.push(invalid_as(
+        "order_status_opt_before_location",
+        "STATUS opt with reserved bit 2 and an out-of-range latitude.",
+        Raw::new(0x04, 4, p).bytes(),
+        "reserved_bits_set",
+        Some("opt"),
     ));
 
     // --- invalid: key rules ------------------------------------------------
@@ -579,6 +799,90 @@ fn build_frame_vectors() -> Value {
         status(status_text_payload(5, "a\u{2029}b".as_bytes())),
     ));
 
+    // Format characters (Cf): all rejected except U+200D.
+    let format_rejects: [(&str, &str, char); 14] = [
+        ("status_text_zwsp", "U+200B ZERO WIDTH SPACE.", '\u{200b}'),
+        (
+            "status_text_zwnj",
+            "U+200C ZERO WIDTH NON-JOINER.",
+            '\u{200c}',
+        ),
+        ("status_text_word_joiner", "U+2060 WORD JOINER.", '\u{2060}'),
+        (
+            "status_text_function_application",
+            "U+2061 FUNCTION APPLICATION.",
+            '\u{2061}',
+        ),
+        (
+            "status_text_invisible_plus",
+            "U+2064 INVISIBLE PLUS.",
+            '\u{2064}',
+        ),
+        (
+            "status_text_bom",
+            "U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM).",
+            '\u{feff}',
+        ),
+        (
+            "status_text_mongolian_vowel_separator",
+            "U+180E MONGOLIAN VOWEL SEPARATOR.",
+            '\u{180e}',
+        ),
+        ("status_text_soft_hyphen", "U+00AD SOFT HYPHEN.", '\u{ad}'),
+        (
+            "status_text_arabic_number_sign",
+            "U+0600 ARABIC NUMBER SIGN.",
+            '\u{600}',
+        ),
+        (
+            "status_text_deprecated_format",
+            "U+206F NOMINAL DIGIT SHAPES.",
+            '\u{206f}',
+        ),
+        (
+            "status_text_musical_format",
+            "U+1D173 MUSICAL SYMBOL BEGIN BEAM.",
+            '\u{1d173}',
+        ),
+        (
+            "status_text_tag_language",
+            "U+E0001 LANGUAGE TAG.",
+            '\u{e0001}',
+        ),
+        (
+            "status_text_tag_latin_a",
+            "U+E0041 TAG LATIN CAPITAL LETTER A.",
+            '\u{e0041}',
+        ),
+        ("status_text_tag_cancel", "U+E007F CANCEL TAG.", '\u{e007f}'),
+    ];
+    for (name, desc, c) in format_rejects {
+        let text = format!("a{c}b");
+        let len = u8::try_from(text.len()).unwrap();
+        v.push(invalid_as(
+            name,
+            desc,
+            status(status_text_payload(len, text.as_bytes())),
+            "invalid_text",
+            None,
+        ));
+    }
+    v.push(valid(
+        "status_text_zwj_emoji_allowed",
+        "U+200D ZERO WIDTH JOINER is the one allowed format character (family emoji).",
+        status_with_text("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
+    ));
+    v.push(valid(
+        "status_text_variation_selector_allowed",
+        "U+FE0F VARIATION SELECTOR-16 is Mn, not Cf, and is allowed.",
+        status_with_text("\u{2764}\u{fe0f}"),
+    ));
+    v.push(valid(
+        "status_text_korean_allowed",
+        "Hangul syllables and spaces.",
+        status_with_text("괜찮아요 여기 있어요"),
+    ));
+
     json!({
         "description": "Bonghwa wire format v1 frame vectors. Generated by core/tests/vectors.rs. Public keys and signatures are arbitrary bytes; Phase 1 checks only sender_key_id = SHA-256(public_key)[0..8].",
         "vectors": v,
@@ -608,6 +912,12 @@ fn link_invalid(name: &str, description: &str, bytes: Vec<u8>) -> Value {
         "hex": hex(&bytes),
         "expect": { "error": error_json(&err) },
     })
+}
+
+fn link_invalid_as(name: &str, description: &str, bytes: Vec<u8>, code: &str) -> Value {
+    let err = LinkPdu::decode(&bytes).expect_err(name);
+    assert_eq!(err.code(), code, "{name}");
+    link_invalid(name, description, bytes)
 }
 
 fn build_link_vectors() -> Value {
@@ -646,6 +956,24 @@ fn build_link_vectors() -> Value {
             "frag_index 2 of 2.",
             vec![1, 0, 2, 2, 0xaa],
         ),
+        link_invalid_as(
+            "order_length_before_kind",
+            "3 bytes with link_kind 0x02: length is checked first.",
+            vec![2, 0, 0],
+            "pdu_too_short",
+        ),
+        link_invalid_as(
+            "order_kind_before_count",
+            "link_kind 0x02 and frag_count 0.",
+            vec![2, 0, 0, 0, 0xaa],
+            "unknown_link_kind",
+        ),
+        link_invalid_as(
+            "order_count_before_index",
+            "frag_count 0 and frag_index 5.",
+            vec![1, 0, 5, 0, 0xaa],
+            "invalid_frag_count",
+        ),
     ];
     json!({
         "description": "Bonghwa wire format v1 link PDU vectors. Generated by core/tests/vectors.rs.",
@@ -671,6 +999,7 @@ fn build_fragmentation_vectors() -> Value {
             "max_write_len": mtu,
             "frag_id": frag_id,
             "frame_hex": hex(&bytes),
+            "signature_is_placeholder": !frame.signature.is_empty(),
             "pdus": pdus.iter().map(|p| hex(p)).collect::<Vec<_>>(),
         }));
     }
@@ -747,6 +1076,11 @@ fn committed_frame_vectors_decode_as_recorded() {
                     vec["expect"]["ok"],
                     "vector {name}"
                 );
+                // Phase 1 has no signature scheme: every signature in the
+                // vectors is filler and must be marked for Phase 2.
+                if !frame.signature.is_empty() {
+                    assert_eq!(vec["signature_is_placeholder"], true, "{name}");
+                }
                 assert_eq!(frame.encode().unwrap(), bytes, "re-encode {name}");
             }
             Err(e) => assert_eq!(error_json(&e), vec["expect"]["error"], "vector {name}"),

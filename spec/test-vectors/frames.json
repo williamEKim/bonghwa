@@ -58,6 +58,7 @@
       "name": "sos_second_beacon_location",
       "description": "Second beacon of the same incident: new message_id, sos_seq 1, location, ACK_REQUESTED, 64-byte placeholder signature (not a real signature).",
       "hex": "01110208111213141516171802d449a31fbb267c6b189a1e40001911111111111111111111111111111111111111111111111111111111111111110102030405060708000102023f01166431684baf4e20000c015a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "signature_is_placeholder": true,
       "expect": {
         "ok": {
           "type": "sos",
@@ -166,6 +167,7 @@
       "name": "status_max_frame",
       "description": "Largest v1 frame: STATUS with location, 120-byte text, key, signature. 257 bytes.",
       "hex": "0101040621222324252627289f72ea0cf49536e36b189a0040008622222222222222222222222222222222222222222222222222222222222222220003166431684baf4e20000c01786161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161615a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "signature_is_placeholder": true,
       "expect": {
         "ok": {
           "type": "status",
@@ -531,7 +533,8 @@
           "code": "invalid_signature_len",
           "field": null
         }
-      }
+      },
+      "signature_is_placeholder": true
     },
     {
       "name": "signature_len_63",
@@ -542,7 +545,8 @@
           "code": "invalid_signature_len",
           "field": null
         }
-      }
+      },
+      "signature_is_placeholder": true
     },
     {
       "name": "signature_len_65",
@@ -553,7 +557,8 @@
           "code": "invalid_signature_len",
           "field": null
         }
-      }
+      },
+      "signature_is_placeholder": true
     },
     {
       "name": "payload_len_193",
@@ -570,6 +575,50 @@
       "name": "payload_len_over_type_max",
       "description": "HELLO payload of 9 bytes (type maximum 8).",
       "hex": "0100010001020304050607085a5a5a5a5a5a5a5a6b189a0000000901010000013b000000",
+      "expect": {
+        "error": {
+          "code": "payload_too_long",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "sos_payload_len_26",
+      "description": "One byte above the per-type maximum payload length; rejected from the header alone.",
+      "hex": "01010200010203040506070802d449a31fbb267c6b189a0000001a11111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000",
+      "expect": {
+        "error": {
+          "code": "payload_too_long",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "sos_cancel_payload_len_10",
+      "description": "One byte above the per-type maximum payload length; rejected from the header alone.",
+      "hex": "01010300010203040506070802d449a31fbb267c6b189a0000000a111111111111111111111111111111111111111111111111111111111111111100000000000000000000",
+      "expect": {
+        "error": {
+          "code": "payload_too_long",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_payload_len_135",
+      "description": "One byte above the per-type maximum payload length; rejected from the header alone.",
+      "hex": "0100040001020304050607085a5a5a5a5a5a5a5a6b189a00000087000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": {
+        "error": {
+          "code": "payload_too_long",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "ack_payload_len_20",
+      "description": "One byte above the per-type maximum payload length; rejected from the header alone.",
+      "hex": "0100050001020304050607085a5a5a5a5a5a5a5a6b189a000000140000000000000000000000000000000000000000",
       "expect": {
         "error": {
           "code": "payload_too_long",
@@ -608,7 +657,8 @@
           "code": "truncated",
           "field": null
         }
-      }
+      },
+      "signature_is_placeholder": true
     },
     {
       "name": "over_max_frame_len",
@@ -618,6 +668,206 @@
         "error": {
           "code": "length_mismatch",
           "field": null
+        }
+      },
+      "signature_is_placeholder": true
+    },
+    {
+      "name": "order_length_before_version",
+      "description": "316 bytes starting with version 2: the total length is checked first.",
+      "hex": "02000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expect": {
+        "error": {
+          "code": "length_mismatch",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_version_before_truncation",
+      "description": "1-byte input with version 2: version is checked as soon as it is read.",
+      "hex": "02",
+      "expect": {
+        "error": {
+          "code": "unsupported_version",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_critical_flags_before_type",
+      "description": "Unknown critical flag and unknown type: flags are checked first.",
+      "hex": "0102060401020304050607085a5a5a5a5a5a5a5a6b189a000000020100",
+      "expect": {
+        "error": {
+          "code": "unknown_critical_flags",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_type_before_truncation",
+      "description": "3-byte input with unknown type 0x06.",
+      "hex": "010006",
+      "expect": {
+        "error": {
+          "code": "unknown_type",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_truncation_before_hello_ttl",
+      "description": "HELLO with ttl 1, cut inside the header: the full header is read before ttl is checked.",
+      "hex": "0100010101020304050607085a5a5a5a5a5a5a5a",
+      "expect": {
+        "error": {
+          "code": "truncated",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_hello_ttl_before_message_id",
+      "description": "HELLO with ttl 1 and all-zero message_id.",
+      "hex": "0100010100000000000000005a5a5a5a5a5a5a5a6b189a0000000801010000013b0000",
+      "expect": {
+        "error": {
+          "code": "ttl_not_zero",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_message_id_before_sender_key_id",
+      "description": "Both ids all-zero.",
+      "hex": "01000404000000000000000000000000000000006b189a000000020100",
+      "expect": {
+        "error": {
+          "code": "zero_id",
+          "field": "message_id"
+        }
+      }
+    },
+    {
+      "name": "order_sender_key_id_before_signature_len",
+      "description": "All-zero sender_key_id and signature_len 63.",
+      "hex": "01000404010203040506070800000000000000006b189a003f00020100",
+      "expect": {
+        "error": {
+          "code": "zero_id",
+          "field": "sender_key_id"
+        }
+      }
+    },
+    {
+      "name": "order_signature_len_before_payload_len",
+      "description": "signature_len 63 and payload_len 193.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a003f00c10100",
+      "expect": {
+        "error": {
+          "code": "invalid_signature_len",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_payload_len_before_truncation",
+      "description": "payload_len 193 with no payload bytes present.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a000000c1",
+      "expect": {
+        "error": {
+          "code": "payload_too_long",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_truncation_before_payload",
+      "description": "Signature cut short and invalid battery in the payload: lengths are checked before the payload is decoded.",
+      "hex": "01010208010203040506070802d449a31fbb267c6b189a0040000e111111111111111111111111111111111111111111111111111111111111111101020304050607080000020165005a5a5a5a5a5a5a5a5a5a",
+      "expect": {
+        "error": {
+          "code": "truncated",
+          "field": null
+        }
+      },
+      "signature_is_placeholder": true
+    },
+    {
+      "name": "order_trailing_before_payload",
+      "description": "Trailing byte and invalid battery.",
+      "hex": "01010208010203040506070802d449a31fbb267c6b189a0000000e1111111111111111111111111111111111111111111111111111111111111111010203040506070800000201650000",
+      "expect": {
+        "error": {
+          "code": "length_mismatch",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_payload_before_missing_key",
+      "description": "SOS without key and with battery 101: payload errors come before the key rules.",
+      "hex": "0100020801020304050607085a5a5a5a5a5a5a5a6b189a0000000e0102030405060708000002016500",
+      "expect": {
+        "error": {
+          "code": "out_of_range",
+          "field": "battery"
+        }
+      }
+    },
+    {
+      "name": "order_key_id_before_heard_ttl",
+      "description": "ACK/HEARD with mismatched key id and ttl 1.",
+      "hex": "0101050101020304050607089f72ea0cf49536e36b189a0000001311111111111111111111111111111111111111111111111111111111111111110102d449a31fbb267c01020304050607080000",
+      "expect": {
+        "error": {
+          "code": "key_id_mismatch",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_payload_fields_in_wire_order",
+      "description": "SOS with all-zero incident_id and battery 101: incident_id comes first.",
+      "hex": "01010208010203040506070802d449a31fbb267c6b189a0000000e11111111111111111111111111111111111111111111111111111111111111110000000000000000000002016500",
+      "expect": {
+        "error": {
+          "code": "zero_id",
+          "field": "incident_id"
+        }
+      }
+    },
+    {
+      "name": "order_hello_field_checks",
+      "description": "HELLO with proto_min 0, max_frame_len 314, reserved 1: proto_version first.",
+      "hex": "0100010001020304050607085a5a5a5a5a5a5a5a6b189a0000000800010000013a0001",
+      "expect": {
+        "error": {
+          "code": "out_of_range",
+          "field": "proto_version"
+        }
+      }
+    },
+    {
+      "name": "order_hello_truncation_before_fields",
+      "description": "7-byte HELLO payload with proto_min 0: all HELLO fields are read before they are checked.",
+      "hex": "0100010001020304050607085a5a5a5a5a5a5a5a6b189a0000000700010000013a00",
+      "expect": {
+        "error": {
+          "code": "truncated",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_status_opt_before_location",
+      "description": "STATUS opt with reserved bit 2 and an out-of-range latitude.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000d000535a4e90100000000000000",
+      "expect": {
+        "error": {
+          "code": "reserved_bits_set",
+          "field": "opt"
         }
       }
     },
@@ -1069,6 +1319,232 @@
         "error": {
           "code": "invalid_text",
           "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_zwsp",
+      "description": "U+200B ZERO WIDTH SPACE.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e2808b62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_zwnj",
+      "description": "U+200C ZERO WIDTH NON-JOINER.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e2808c62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_word_joiner",
+      "description": "U+2060 WORD JOINER.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e281a062",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_function_application",
+      "description": "U+2061 FUNCTION APPLICATION.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e281a162",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_invisible_plus",
+      "description": "U+2064 INVISIBLE PLUS.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e281a462",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_bom",
+      "description": "U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM).",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561efbbbf62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_mongolian_vowel_separator",
+      "description": "U+180E MONGOLIAN VOWEL SEPARATOR.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e1a08e62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_soft_hyphen",
+      "description": "U+00AD SOFT HYPHEN.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000700020461c2ad62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_arabic_number_sign",
+      "description": "U+0600 ARABIC NUMBER SIGN.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000700020461d88062",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_deprecated_format",
+      "description": "U+206F NOMINAL DIGIT SHAPES.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000800020561e281af62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_musical_format",
+      "description": "U+1D173 MUSICAL SYMBOL BEGIN BEAM.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000900020661f09d85b362",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_tag_language",
+      "description": "U+E0001 LANGUAGE TAG.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000900020661f3a0808162",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_tag_latin_a",
+      "description": "U+E0041 TAG LATIN CAPITAL LETTER A.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000900020661f3a0818162",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_tag_cancel",
+      "description": "U+E007F CANCEL TAG.",
+      "hex": "0100040401020304050607085a5a5a5a5a5a5a5a6b189a0000000900020661f3a081bf62",
+      "expect": {
+        "error": {
+          "code": "invalid_text",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "status_text_zwj_emoji_allowed",
+      "description": "U+200D ZERO WIDTH JOINER is the one allowed format character (family emoji).",
+      "hex": "0100040431323334353637385a5a5a5a5a5a5a5a6b189a00000015010212f09f91a8e2808df09f91a9e2808df09f91a7",
+      "expect": {
+        "ok": {
+          "type": "status",
+          "flags": "0x00",
+          "ttl": 4,
+          "message_id": "3132333435363738",
+          "sender_key_id": "5a5a5a5a5a5a5a5a",
+          "timestamp": 1796774400,
+          "public_key": null,
+          "signature_len": 0,
+          "frame_len": 48,
+          "payload": {
+            "code": 1,
+            "location": null,
+            "text": "👨‍👩‍👧"
+          },
+          "signed_region": "626f6e676877612f76312f6672616d650100040031323334353637385a5a5a5a5a5a5a5a6b189a00000015010212f09f91a8e2808df09f91a9e2808df09f91a7"
+        }
+      }
+    },
+    {
+      "name": "status_text_variation_selector_allowed",
+      "description": "U+FE0F VARIATION SELECTOR-16 is Mn, not Cf, and is allowed.",
+      "hex": "0100040431323334353637385a5a5a5a5a5a5a5a6b189a00000009010206e29da4efb88f",
+      "expect": {
+        "ok": {
+          "type": "status",
+          "flags": "0x00",
+          "ttl": 4,
+          "message_id": "3132333435363738",
+          "sender_key_id": "5a5a5a5a5a5a5a5a",
+          "timestamp": 1796774400,
+          "public_key": null,
+          "signature_len": 0,
+          "frame_len": 36,
+          "payload": {
+            "code": 1,
+            "location": null,
+            "text": "❤️"
+          },
+          "signed_region": "626f6e676877612f76312f6672616d650100040031323334353637385a5a5a5a5a5a5a5a6b189a00000009010206e29da4efb88f"
+        }
+      }
+    },
+    {
+      "name": "status_text_korean_allowed",
+      "description": "Hangul syllables and spaces.",
+      "hex": "0100040431323334353637385a5a5a5a5a5a5a5a6b189a0000002001021deab49cecb0aeec9584ec9a9420ec97aceab8b020ec9e88ec96b4ec9a94",
+      "expect": {
+        "ok": {
+          "type": "status",
+          "flags": "0x00",
+          "ttl": 4,
+          "message_id": "3132333435363738",
+          "sender_key_id": "5a5a5a5a5a5a5a5a",
+          "timestamp": 1796774400,
+          "public_key": null,
+          "signature_len": 0,
+          "frame_len": 59,
+          "payload": {
+            "code": 1,
+            "location": null,
+            "text": "괜찮아요 여기 있어요"
+          },
+          "signed_region": "626f6e676877612f76312f6672616d650100040031323334353637385a5a5a5a5a5a5a5a6b189a0000002001021deab49cecb0aeec9584ec9a9420ec97aceab8b020ec9e88ec96b4ec9a94"
         }
       }
     }

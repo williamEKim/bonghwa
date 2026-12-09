@@ -85,6 +85,8 @@ Dependencies (Phase 1):
 | `serde_json` | dev | MIT/Apache-2.0 | Reading and regenerating test vectors |
 | `libfuzzer-sys`, `arbitrary` | fuzz | MIT/Apache-2.0 / MIT/Apache-2.0 | cargo-fuzz |
 
+**MSRV: Rust 1.88** (`rust-version` in the workspace `Cargo.toml`, checked by the CI `msrv` job). Dependencies use caret requirements, not exact pins; `Cargo.lock` records the resolved versions, and the MSRV-aware resolver picks the newest versions that support 1.88.
+
 No async runtime, no logging framework, no I/O crates in `core`. The simulator PRNG is our own SplitMix64 (non-cryptographic, documented as such) so traces stay stable across dependency upgrades. It is not used for anything security-relevant.
 
 Parser modules (`wire`, `frag`) deny `clippy::indexing_slicing`, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::arithmetic_side_effects`. They use `get()`, checked arithmetic, and the `Reader` cursor only.
@@ -453,3 +455,15 @@ Each step is a separate commit. Work stops after step 1 for review of the wire f
 1. `wire` and `frag` modules, `limits`, `ids`, `time`, `error`; test vectors; fuzz targets `frame_decode`, `payload_decode`, `link_pdu_decode`, `reassembly`; CI workflow, `deny.toml`, release check script.
 2. `auth`, `identity`, `dedup`, `ratelimit`, `queue`, `sos`, `peers`, `relay`, `node`; fuzz target `node_inputs`.
 3. `sim` and scenarios S1-S19.
+
+---
+
+## 12. Carried into Phase 2
+
+Items that Phase 1 leaves deliberately incomplete and Phase 2 must close.
+
+| Item | Where | What Phase 2 must do |
+|---|---|---|
+| Placeholder signatures in test vectors | `spec/test-vectors/*.json`, vectors marked `"signature_is_placeholder": true` | Replace the `0x5a` filler with real signatures from the chosen signature library over `signed_region`, with real key pairs, and drop the flag. Add vectors with a valid signature over a tampered frame (must fail verification). `core/tests/vectors.rs` fails today if a signed vector lacks the flag; Phase 2 inverts that check. |
+| Real `Verifier` and `Signer` | `core/src/auth.rs` | Implement with a vetted library (rule 7); the default build then gets a verifier. |
+| Q16 replay window for silent victims | section 5.3 | Decide from the S19 results (step 3). |

@@ -263,7 +263,7 @@ impl StatusCode {
 }
 
 /// Validated STATUS text: 1 to 120 bytes of UTF-8 without control,
-/// line/paragraph separator, or bidirectional formatting characters.
+/// line/paragraph separator, or format characters (except U+200D).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text(String);
 
@@ -290,20 +290,50 @@ impl Text {
     }
 }
 
+/// Format characters (general category `Cf`, Unicode 16.0) plus the whole
+/// tag block, as inclusive code point ranges. Hard-coded so the decision does
+/// not depend on the Unicode version of any library. U+200D (ZERO WIDTH
+/// JOINER) is inside a range but is allowed by [`is_forbidden_char`].
+pub const FORMAT_CHAR_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE007F),
+];
+
+/// The one format character allowed in STATUS text (emoji sequences need it).
+pub const ZERO_WIDTH_JOINER: char = '\u{200D}';
+
 /// Characters rejected in STATUS text: general category Cc (C0, DEL, C1),
-/// U+2028, U+2029, and bidirectional formatting characters.
+/// U+2028, U+2029, and every format character in [`FORMAT_CHAR_RANGES`]
+/// except U+200D.
 pub fn is_forbidden_char(c: char) -> bool {
+    if c == ZERO_WIDTH_JOINER {
+        return false;
+    }
+    let cp = u32::from(c);
     c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        )
+        || c == '\u{2028}'
+        || c == '\u{2029}'
+        || FORMAT_CHAR_RANGES
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&cp))
 }
 
 /// STATUS payload (2 to 134 bytes).

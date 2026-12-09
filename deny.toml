@@ -21,6 +21,8 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.9
+# Keep the allow list stable even when no current dependency uses an entry.
+unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"

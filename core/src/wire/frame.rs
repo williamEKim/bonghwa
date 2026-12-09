@@ -82,10 +82,10 @@ impl Frame {
         if payload.requires_public_key() && public_key.is_none() {
             return Err(DecodeError::MissingPublicKey);
         }
-        if let Some(key) = &public_key {
-            if KeyId::from_public_key(key) != header.sender_key_id {
-                return Err(DecodeError::KeyIdMismatch);
-            }
+        if let Some(key) = &public_key
+            && KeyId::from_public_key(key) != header.sender_key_id
+        {
+            return Err(DecodeError::KeyIdMismatch);
         }
         if payload.is_link_local() && header.ttl != 0 {
             return Err(DecodeError::TtlNotZero);

@@ -188,3 +188,42 @@ fn build_info_reflects_features() {
     assert_eq!(info.protocol_version, 1);
     assert_eq!(info.authenticated, !cfg!(feature = "unauthenticated"));
 }
+
+#[test]
+fn format_char_table_is_sorted_and_disjoint() {
+    use bonghwa_core::wire::payload::FORMAT_CHAR_RANGES;
+    for w in FORMAT_CHAR_RANGES.windows(2) {
+        assert!(w[0].0 <= w[0].1 && w[0].1 < w[1].0, "{w:x?}");
+    }
+}
+
+#[test]
+fn format_chars_rejected_except_zwj() {
+    use bonghwa_core::wire::is_forbidden_char;
+    for c in [
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{feff}',
+        '\u{180e}',
+        '\u{e0000}',
+        '\u{e0020}',
+        '\u{e007f}',
+    ] {
+        assert!(is_forbidden_char(c), "{c:?}");
+    }
+    for c in [
+        '\u{200d}',
+        '\u{fe0f}',
+        '가',
+        'a',
+        ' ',
+        '\u{2065}',
+        '\u{e0080}',
+    ] {
+        assert!(!is_forbidden_char(c), "{c:?}");
+    }
+}

@@ -116,6 +116,39 @@
           "field": null
         }
       }
+    },
+    {
+      "name": "order_length_before_kind",
+      "description": "3 bytes with link_kind 0x02: length is checked first.",
+      "hex": "020000",
+      "expect": {
+        "error": {
+          "code": "pdu_too_short",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_kind_before_count",
+      "description": "link_kind 0x02 and frag_count 0.",
+      "hex": "02000000aa",
+      "expect": {
+        "error": {
+          "code": "unknown_link_kind",
+          "field": null
+        }
+      }
+    },
+    {
+      "name": "order_count_before_index",
+      "description": "frag_count 0 and frag_index 5.",
+      "hex": "01000500aa",
+      "expect": {
+        "error": {
+          "code": "invalid_frag_count",
+          "field": null
+        }
+      }
     }
   ]
 }
