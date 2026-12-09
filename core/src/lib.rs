@@ -30,6 +30,8 @@ pub mod queue;
 pub mod ratelimit;
 pub mod relay;
 pub mod rng;
+#[cfg(feature = "sim")]
+pub mod sim;
 pub mod sos;
 pub mod time;
 pub mod wire;
@@ -38,6 +40,8 @@ pub use auth::{SignError, Signer, Verdict, Verifier};
 pub use config::{Config, ConfigError, Rate};
 pub use error::{DecodeError, EncodeError, FragError, ReassemblyError};
 pub use ids::{IncidentId, KeyId, MessageId, PublicKey};
+#[cfg(feature = "sim")]
+pub use node::LateSos;
 pub use node::{
     Action, AppEvent, Node, NodeError, NodeStats, SendError, Sizes, SosRef, SosRequest,
     StatusRequest,

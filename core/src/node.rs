@@ -301,6 +301,33 @@ struct Own {
     partition: Option<Partition>,
 }
 
+/// Q16 experiment: how an SOS older than `freshness_past_s` is treated.
+/// Simulator only; not part of the shipped configuration and not a
+/// decision (`docs/SIMULATOR.md`, S22).
+#[cfg(feature = "sim")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateSos {
+    /// v1 behavior: rejected as stale.
+    Off,
+    /// Option (B): accept an SOS up to `window_s` old if its `sos_seq` is
+    /// higher than the highest seen for its `(sender, incident)`. The table
+    /// holds at most `capacity` incidents (oldest evicted) for `window_s`
+    /// plus `freshness_future_s`. Accepted late SOS are stored and relayed.
+    SeqTable {
+        /// Oldest accepted SOS timestamp, seconds before the local clock.
+        window_s: u32,
+        /// Incidents remembered.
+        capacity: usize,
+    },
+    /// Option (C): an SOS up to `window_s` old is shown but never relayed
+    /// or stored. Stored beacons older than `freshness_past_s` are handed to
+    /// a new link with TTL 0 (one hop, display only).
+    DisplayOnly {
+        /// Oldest shown SOS timestamp, seconds before the local clock.
+        window_s: u32,
+    },
+}
+
 fn with_ttl(bytes: &[u8], ttl: u8) -> Arc<[u8]> {
     let mut v = bytes.to_vec();
     if let Some(b) = v.get_mut(TTL_OFFSET) {
@@ -354,6 +381,11 @@ pub struct Node<R, V, S> {
     actions: VecDeque<Action>,
     events: VecDeque<AppEvent>,
     stats: NodeStats,
+    #[cfg(feature = "sim")]
+    late: LateSos,
+    /// `(sender, incident)` -> (highest `sos_seq`, last update), option (B).
+    #[cfg(feature = "sim")]
+    seq_table: BTreeMap<SosKey, (u16, Instant)>,
 }
 
 impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
@@ -390,6 +422,10 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             actions: VecDeque::new(),
             events: VecDeque::new(),
             stats: NodeStats::default(),
+            #[cfg(feature = "sim")]
+            late: LateSos::Off,
+            #[cfg(feature = "sim")]
+            seq_table: BTreeMap::new(),
             config,
             rng,
             verifier,
@@ -425,6 +461,17 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// Dedup counters.
     pub fn dedup_stats(&self) -> crate::dedup::DedupStats {
         self.dedup.stats()
+    }
+
+    /// True if the SOS store holds an active beacon of this incident (it
+    /// will be offered to new links).
+    pub fn has_stored_sos(&self, sender: KeyId, incident: IncidentId) -> bool {
+        self.sos.has_active(&SosKey { sender, incident })
+    }
+
+    /// SOS store counters.
+    pub fn sos_store_stats(&self) -> crate::sos::SosStoreStats {
+        self.sos.stats()
     }
 
     /// Dedup occupancy per peer slot for a partition.
@@ -706,6 +753,8 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             return;
         }
 
+        #[allow(unused_mut, unused_variables, reason = "only the sim build uses it")]
+        let mut late = false;
         let clock_suspect = match freshness(
             frame.timestamp,
             now.unix.0,
@@ -714,11 +763,21 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             self.config.clock_suspect_future_s,
         ) {
             Freshness::Fresh { clock_suspect } => clock_suspect,
+            #[cfg(feature = "sim")]
+            Freshness::TooOld if self.late_window_admits(&frame, now) => {
+                late = true;
+                false
+            }
             Freshness::TooOld | Freshness::TooNew => {
                 bump(&mut self.stats.stale);
                 return;
             }
         };
+        #[cfg(feature = "sim")]
+        if self.seq_table_rejects(&frame, now, late) {
+            bump(&mut self.stats.stale);
+            return;
+        }
 
         if let Payload::Ack(a) = &frame.payload {
             let referenced = DedupKey {
@@ -768,6 +827,23 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             Err(InsertError::Duplicate) => return,
         }
 
+        #[cfg(feature = "sim")]
+        if late && matches!(self.late, LateSos::DisplayOnly { .. }) {
+            // Option (C): show, never store or relay.
+            if let Payload::Sos(sos) = &frame.payload {
+                self.push_event(AppEvent::SosReceived {
+                    sender: frame.sender_key_id,
+                    incident_id: sos.incident_id,
+                    sos: *sos,
+                    timestamp: frame.timestamp,
+                    age_s: now.unix.0.saturating_sub(frame.timestamp),
+                    clock_suspect: false,
+                    link,
+                    first_hop: false,
+                });
+            }
+            return;
+        }
         let relay = self.deliver(now, link, slot, &frame, bytes, dg, eff_ttl, clock_suspect);
         if relay && eff_ttl > 0 {
             self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, false);
@@ -1044,9 +1120,10 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             let frame = inc.last_frame.clone();
             self.enqueue(link, frame, Priority::Critical);
         }
+        let past = self.forward_window_s();
         let list = self.sos.forwardable(
             now.unix.0,
-            self.config.freshness_past_s,
+            past,
             Some(peer_key),
             self.config.sos_forward_per_link,
         );
@@ -1055,11 +1132,97 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 bump(&mut self.stats.relay_budget_dropped);
                 break;
             }
-            let frame = with_ttl(&b.frame, b.ttl.saturating_sub(1));
+            let fresh = u64::from(b.timestamp) + u64::from(self.config.freshness_past_s)
+                >= u64::from(now.unix.0);
+            let ttl = if fresh { b.ttl.saturating_sub(1) } else { 0 };
+            let frame = with_ttl(&b.frame, ttl);
             if self.enqueue(link, frame, Priority::Critical) {
                 bump(&mut self.stats.stored_forwarded);
             }
         }
+    }
+
+    #[cfg(not(feature = "sim"))]
+    fn forward_window_s(&self) -> u32 {
+        self.config.freshness_past_s
+    }
+
+    #[cfg(feature = "sim")]
+    fn forward_window_s(&self) -> u32 {
+        match self.late {
+            LateSos::Off => self.config.freshness_past_s,
+            LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } => window_s,
+        }
+    }
+
+    /// Q16 experiment switch (simulator only). Also stretches the SOS store
+    /// lifetime to the window, so stored beacons survive long enough.
+    #[cfg(feature = "sim")]
+    pub fn set_late_sos(&mut self, late: LateSos) {
+        self.late = late;
+        if let LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } = late {
+            let ms = u64::from(window_s).saturating_mul(1_000);
+            self.sos.set_ttl(ms.max(self.config.sos_store_ttl_ms));
+        }
+    }
+
+    /// Entries in the option (B) table.
+    #[cfg(feature = "sim")]
+    pub fn late_table_len(&self) -> usize {
+        self.seq_table.len()
+    }
+
+    #[cfg(feature = "sim")]
+    fn late_window_admits(&self, frame: &Frame, now: Now) -> bool {
+        let window = match self.late {
+            LateSos::Off => return false,
+            LateSos::SeqTable { window_s, .. } | LateSos::DisplayOnly { window_s } => window_s,
+        };
+        matches!(frame.payload, Payload::Sos(_))
+            && u64::from(frame.timestamp) + u64::from(window) >= u64::from(now.unix.0)
+    }
+
+    /// Option (B): a late SOS is a replay unless its `sos_seq` is higher
+    /// than the highest seen for the incident. Records every accepted SOS.
+    #[cfg(feature = "sim")]
+    fn seq_table_rejects(&mut self, frame: &Frame, now: Now, late: bool) -> bool {
+        let LateSos::SeqTable { window_s, capacity } = self.late else {
+            return false;
+        };
+        let Payload::Sos(sos) = &frame.payload else {
+            return false;
+        };
+        let life_ms =
+            (u64::from(window_s) + u64::from(self.config.freshness_future_s)).saturating_mul(1_000);
+        self.seq_table
+            .retain(|_, (_, t)| now.mono.saturating_millis_since(*t) < life_ms);
+        let key = SosKey {
+            sender: frame.sender_key_id,
+            incident: sos.incident_id,
+        };
+        match self.seq_table.get_mut(&key) {
+            Some((seq, _)) if late && sos.sos_seq <= *seq => return true,
+            Some((seq, t)) => {
+                if sos.sos_seq > *seq {
+                    *seq = sos.sos_seq;
+                    *t = now.mono;
+                }
+            }
+            None => {
+                if self.seq_table.len() >= capacity.max(1) {
+                    let oldest = self
+                        .seq_table
+                        .iter()
+                        .min_by_key(|(k, (_, t))| (*t, **k))
+                        .map(|(k, _)| *k);
+                    if let Some(k) = oldest {
+                        self.seq_table.remove(&k);
+                    }
+                }
+                self.seq_table.insert(key, (sos.sos_seq, now.mono));
+            }
+        }
+        false
     }
 
     // ------------------------------------------------------------------

@@ -242,9 +242,20 @@ impl SosStore {
         false
     }
 
+    /// True if an active beacon of the incident is stored.
+    pub fn has_active(&self, key: &SosKey) -> bool {
+        matches!(self.map.get(key).map(|s| &s.state), Some(State::Active(_)))
+    }
+
     /// True if the incident is marked cancelled.
     pub fn is_cancelled(&self, key: &SosKey) -> bool {
         matches!(self.map.get(key).map(|s| &s.state), Some(State::Cancelled))
+    }
+
+    /// Changes the entry lifetime (simulator experiments only).
+    #[cfg(feature = "sim")]
+    pub fn set_ttl(&mut self, ttl_ms: u64) {
+        self.ttl_ms = ttl_ms;
     }
 
     /// Removes entries at the end of their lifetime.

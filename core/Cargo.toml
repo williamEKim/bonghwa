@@ -26,8 +26,16 @@ name = "node"
 required-features = ["sim"]
 
 [[test]]
+name = "sim"
+required-features = ["sim"]
+
+[[test]]
 name = "unauthenticated"
 required-features = ["sim", "unauthenticated"]
+
+[[example]]
+name = "sim_report"
+required-features = ["sim"]
 
 [lints.rust]
 unsafe_code = "forbid"
