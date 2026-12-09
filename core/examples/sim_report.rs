@@ -479,10 +479,10 @@ fn amp() {
 fn amp_kind(kind: SpamKind) {
     println!("### AMP ({kind:?}): re-processing of evicted dedup entries\n");
     println!(
-        "Grid 4 x 4. A key-churning {kind:?} spammer next to node 0 sends 4 frames/s (the per-link critical budget for SOS; half the normal budget for STATUS) from 5 s to 5 min, so node 0's dedup slot for that link turns over every 32 s. A genuine SOS starts at node 15 at 60 s. A replayer next to node 0 captures the first {CAP} relayable frames it hears from node 0 (spam relayed by node 0, and genuine beacons) and replays all of them at 6 min and again at 7 min (inside the 20 min freshness window). Spam stops before the first replay, so the work in the minute after each replay is caused by it. Admitted: node 0 verifications per frame sent to it (the rest are dropped by the per-link frame budget before verification). Per admitted frame: verifications and relay transmissions summed over all 16 nodes (HELLO verifications included, about 3 per node per minute), divided by node 0's verifications. {MSEEDS} seeds, mean ± 95 % CI.\n"
+        "Grid 4 x 4. A key-churning {kind:?} spammer next to node 0 sends 4 frames/s (the per-link critical budget for SOS; half the normal budget for STATUS) from 5 s to 5 min, so node 0's dedup slot for that link turns over every 32 s. A genuine SOS starts at node 15 at 60 s. A replayer next to node 0 captures the first {CAP} relayable frames it hears from node 0 (spam relayed by node 0, and genuine beacons) and replays all of them at 6 min and again at 7 min (inside the 20 min freshness window). Spam stops before the first replay, so the work in the minute after each replay is caused by it. Verified at node 0: node 0 signature verifications per frame sent to it; frames dropped by the per-link frame budget and frames still in the dedup cache (duplicates) are not verified. Per verified frame: verifications and relay transmissions summed over all 16 nodes (HELLO verifications included, about 3 per node per minute), divided by node 0's verifications; when node 0 verified only a few frames this ratio is dominated by HELLOs. {MSEEDS} seeds, mean ± 95 % CI.\n"
     );
     println!(
-        "| Window | Admitted at node 0 | Verifications per admitted frame | Relays per admitted frame |"
+        "| Window | Verified at node 0 | Verifications per verified frame | Relays per verified frame |"
     );
     println!("|---|---|---|---|");
     let mut rows: Vec<AmpRow> = vec![

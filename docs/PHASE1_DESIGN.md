@@ -233,8 +233,8 @@ Per-key origination limits do nothing against an attacker who uses a new key per
 | Item | Lifetime *(tunable)* |
 |---|---|
 | Dedup entry | 30 min (`DEDUP_TTL`) |
-| SOS store entry (latest beacon of an incident, including location) | 30 min after it was stored |
-| Stored `SOS_CANCEL` | 30 min |
+| SOS store entry (latest beacon of an incident, including location) | 60 min after it was stored (30 min before the Q16 decision; `MAX_SOS_RETENTION_MS`) |
+| Stored `SOS_CANCEL` | 60 min (store lifetime) |
 | Reassembly buffer | 2 s |
 | Peer without traffic or HELLO | 3 min, then `Action::Disconnect` |
 
@@ -318,9 +318,9 @@ With several attacker devices, each on its own link, the quota multiplies. The s
 
 - Holds the latest verified beacon per `(sender_key_id, incident_id)`, up to 64 incidents *(tunable)*, with per-link quota (5.4). Higher `sos_seq` supersedes; equal `sos_seq` with a different digest is ignored.
 - On a new link (after HELLO), the node sends stored beacons that are within `W_past` and have `ttl > 0`, at most 16 per new link.
-- A verified `SOS_CANCEL` removes the incident and is stored for 30 min, so older beacons arriving later are rejected.
+- A verified `SOS_CANCEL` removes the incident and is stored for the store lifetime (60 min), so older beacons arriving later are rejected, late ones included.
 - **`unauthenticated` build (Q8):** `SOS_CANCEL` produces an `AppEvent::SosCancelClaimed` but the beacon stays in the store and is still relayed.
-- Location data in the store is kept in memory only, at most 30 min (4.2). Core never persists it.
+- Location data in the store is kept in memory only, at most 60 min since the Q16 decision (option C, `docs/SIMULATOR.md` section 6). Core never persists it.
 
 ### 5.6 Outbound queues and global budget
 
