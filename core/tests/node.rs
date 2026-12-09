@@ -487,7 +487,7 @@ fn malformed_flood_requests_disconnect_once() {
 }
 
 #[test]
-fn duplicate_link_closes_exactly_one() {
+fn dual_role_links_both_stay_up() {
     let mut net = Net::new(2, make(20));
     // Both GATT roles: two links between the same pair.
     let now = now_at(net.now_ms);
@@ -516,18 +516,18 @@ fn duplicate_link_closes_exactly_one() {
             }
         }
     }
-    let mut closed = Vec::new();
-    for (i, node) in net.nodes.iter_mut().enumerate() {
+    for node in &mut net.nodes {
         while let Some(a) = node.poll_action() {
-            if let bonghwa_core::Action::Disconnect(l) = a {
-                closed.push((i, l));
-            }
+            assert!(
+                !matches!(a, bonghwa_core::Action::Disconnect(_)),
+                "no automatic duplicate-link disconnect before Phase 2"
+            );
         }
+        assert_eq!(node.stats().duplicate_key_rejected, 0);
     }
-    assert_eq!(closed.len(), 1, "{closed:?}");
-    let (i, l) = closed[0];
-    // The closed link is one where the closing node is peripheral.
-    assert!(matches!((i, l.0), (0, 101) | (1, 200)));
+    let k1 = net.nodes[1].key_id();
+    assert_eq!(net.nodes[0].peer_key(LinkId(100)), Some(k1));
+    assert_eq!(net.nodes[0].peer_key(LinkId(101)), Some(k1));
 }
 
 #[test]
@@ -568,54 +568,77 @@ fn hello_frame(signer: &InsecureTestSigner, now: Now) -> Vec<u8> {
     signer.sign_frame(&frame).unwrap()
 }
 
-/// A stand-in key whose id is above `than` (so the node under test is the
-/// one that resolves duplicate links).
-fn key_above(than: KeyId, salt: u8) -> InsecureTestSigner {
-    (0u8..=255)
-        .map(|i| PublicKey([i ^ salt; 32]))
-        .find(|pk| KeyId::from_public_key(pk) > than)
-        .map(InsecureTestSigner::with_key)
-        .unwrap()
+fn disconnects(node: &mut TestNode) -> Vec<LinkId> {
+    let mut v = Vec::new();
+    while let Some(a) = node.poll_action() {
+        if let bonghwa_core::Action::Disconnect(l) = a {
+            v.push(l);
+        }
+    }
+    v
 }
 
 #[test]
-fn replayed_hello_duplicate_disconnects_respect_cooldown() {
+fn third_link_with_one_key_is_refused_and_existing_links_stay() {
     let mut node = make(30)(0, now_at(0));
-    let attacker_view = key_above(node.key_id(), 0x5A);
-    let mut t = 1_000;
+    let mut rng = SplitMix64::new(99);
+    // Whether the announced key is above or below ours must not matter.
+    for (round, signer) in [
+        InsecureTestSigner::new(&mut rng),
+        InsecureTestSigner::new(&mut rng),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = 10 * round as u64;
+        let t = 1_000 + 100_000 * round as u64;
+        for l in 1..=4u64 {
+            node.link_up(now_at(t), LinkId(base + l), WRITE_LEN, LinkRole::Peripheral)
+                .unwrap();
+        }
+        for l in 1..=3u64 {
+            let f = hello_frame(&signer, now_at(t));
+            node.handle_pdu(now_at(t), LinkId(base + l), &pdu_of(&f, l as u8));
+        }
+        // Links 1 and 2 keep the key; link 3 is refused, nothing else closes.
+        assert_eq!(disconnects(&mut node), vec![LinkId(base + 3)]);
+        assert_eq!(node.peer_key(LinkId(base + 1)), Some(kid(&signer)));
+        assert_eq!(node.peer_key(LinkId(base + 2)), Some(kid(&signer)));
+        assert_eq!(node.peer_key(LinkId(base + 3)), None);
+        assert_eq!(node.stats().duplicate_key_rejected, round as u64 + 1);
+        // After link 1 goes down, link 4 may take the key.
+        node.link_down(now_at(t), LinkId(base + 1));
+        node.link_down(now_at(t), LinkId(base + 3));
+        let f = hello_frame(&signer, now_at(t));
+        node.handle_pdu(now_at(t), LinkId(base + 4), &pdu_of(&f, 9));
+        assert!(disconnects(&mut node).is_empty());
+        assert_eq!(node.peer_key(LinkId(base + 4)), Some(kid(&signer)));
+        for l in [2, 4] {
+            node.link_down(now_at(t), LinkId(base + l));
+        }
+    }
+}
+
+#[test]
+fn key_change_to_a_full_key_is_refused() {
+    let mut node = make(31)(0, now_at(0));
+    let mut rng = SplitMix64::new(7);
+    let a = InsecureTestSigner::new(&mut rng);
+    let b = InsecureTestSigner::new(&mut rng);
     for l in 1..=3u64 {
-        node.link_up(now_at(t), LinkId(l), WRITE_LEN, LinkRole::Peripheral)
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
             .unwrap();
     }
-    let inject = |node: &mut TestNode, t: u64, l: u64, id: u8| {
-        let f = hello_frame(&attacker_view, now_at(t));
-        node.handle_pdu(now_at(t), LinkId(l), &pdu_of(&f, id));
-    };
-    let disconnects = |node: &mut TestNode| {
-        let mut v = Vec::new();
-        while let Some(a) = node.poll_action() {
-            if let bonghwa_core::Action::Disconnect(l) = a {
-                v.push(l);
-            }
-        }
-        v
-    };
-    // The same key on links 1 and 2: one disconnect.
-    inject(&mut node, t, 1, 1);
-    inject(&mut node, t, 2, 2);
-    let first = disconnects(&mut node);
-    assert_eq!(first.len(), 1);
-    node.link_down(now_at(t), first[0]);
-    // Link 3 announces the same key within the cooldown: no disconnect.
-    t += 20_000;
-    inject(&mut node, t, 3, 3);
+    for (l, s) in [(1u64, &a), (2, &a), (3, &b)] {
+        let f = hello_frame(s, now_at(1_000));
+        node.handle_pdu(now_at(1_000), LinkId(l), &pdu_of(&f, l as u8));
+    }
     assert!(disconnects(&mut node).is_empty());
-    assert_eq!(node.stats().duplicate_link_disconnects, 1);
-    // After the cooldown (and the HELLO spacing) the next one is allowed.
-    t += 41_000;
-    inject(&mut node, t, 3, 4);
-    assert_eq!(disconnects(&mut node).len(), 1);
-    assert_eq!(node.stats().duplicate_link_disconnects, 2);
+    // Link 3 now claims key a (rotation or replay): refused, links 1, 2 stay.
+    let f = hello_frame(&a, now_at(2_000));
+    node.handle_pdu(now_at(2_000), LinkId(3), &pdu_of(&f, 9));
+    assert_eq!(disconnects(&mut node), vec![LinkId(3)]);
+    assert_eq!(node.peer_key(LinkId(3)), Some(kid(&b)));
 }
 
 #[test]

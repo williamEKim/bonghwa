@@ -26,7 +26,6 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `malformed_window_ms` | `60000` | ms | No basis; estimate. | `core/src/config.rs` | S16 |
 | `hello_min_interval_ms` | `10000` | ms | No basis; estimate. Six times faster than `hello_interval_ms`, so honest peers never hit it. | `core/src/config.rs` | S16 |
 | `hello_interval_ms` | `60000` | ms | Derived: must be well below `peer_idle_timeout_ms` (a third). | `core/src/config.rs` | S11 |
-| `duplicate_link_cooldown_ms` | `60000` | ms | Maintainer decision (step 2 review); value is an estimate. Bounds HELLO-replay link drops to one per minute. | `core/src/config.rs` | S16 |
 | `peer_idle_timeout_ms` | `180000` | ms | No basis; estimate. Three missed HELLOs. | `core/src/config.rs` | S11, S16 |
 | `origin_sos` | `1 / 20000 ms, burst 3` | frames per key | Derived from the beacon schedule: 3 beacons in the first 60 s (burst 3), then one per 120 s. | `core/src/config.rs` | S5, S17 |
 | `origin_cancel` | `1 / 20000 ms, burst 3` | frames per key | Derived from the cancel schedule: 3 repeats within 90 s. | `core/src/config.rs` | S11 |
@@ -73,6 +72,7 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `REASSEMBLY_TIMEOUT_MS` | `2000` | ms | No basis; estimate. A full frame at the smallest MTU is 20 PDUs; at 50 PDUs/s that is 0.4 s. | `core/src/limits.rs` | S12 |
 | `MAX_TEXT_LEN` | `120` | bytes | Maintainer decision (Q9). | `core/src/limits.rs` | S10 |
 | `MAX_SLOTS` | `16` | links | Derived: width of the `u16` link mask in dedup entries. | `core/src/dedup.rs` | S14 |
+| `MAX_LINKS_PER_KEY` | `2` | links | Maintainer decision (phase 1 hardening, item 1). Two links per peer key cover both GATT roles; a third is refused. Automatic duplicate-link closing is off until Phase 2 binds HELLO to the link. | `core/src/peers.rs` | S16 |
 | `MAX_TTL_CRITICAL` | `12` | hops | Design 4 (Q14 upper option). Clamp for SOS, SOS_CANCEL, ACK/RESPONDER. | `core/src/relay.rs` | S8, S18 |
 | `MAX_TTL_STATUS` | `6` | hops | No basis; estimate. | `core/src/relay.rs` | S8 |
 | `MAX_RELAYS_PER_FRAME` | `2` | relays | Maintainer decision (Phase 1 design decisions, TTL-raising replay): first relay plus one TTL upgrade. | `core/src/relay.rs` | S4, S9, S18 |

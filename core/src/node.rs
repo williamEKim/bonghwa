@@ -16,7 +16,7 @@ use crate::error::EncodeError;
 use crate::frag::Push;
 use crate::ids::{IncidentId, KeyId, MessageId};
 use crate::limits::MAX_FRAME_LEN;
-use crate::peers::{LinkId, LinkRejected, LinkRole, PeerTable};
+use crate::peers::{LinkId, LinkRejected, LinkRole, MAX_LINKS_PER_KEY, PeerTable};
 use crate::queue::{Priority, may_displace};
 use crate::ratelimit::{KeyedLimiter, TokenBucket};
 use crate::relay::{
@@ -36,7 +36,7 @@ use crate::wire::{
 pub enum Action {
     /// Frames are waiting on this link; call `poll_transmit` for it.
     LinkReady(LinkId),
-    /// Close this link (misbehaving, idle, or duplicate).
+    /// Close this link (misbehaving, idle, or a third link with one key).
     Disconnect(LinkId),
 }
 
@@ -231,8 +231,9 @@ pub struct NodeStats {
     pub key_rotations: u64,
     /// Stored SOS beacons sent to new links.
     pub stored_forwarded: u64,
-    /// Links closed because another link announced the same key.
-    pub duplicate_link_disconnects: u64,
+    /// Links refused because `MAX_LINKS_PER_KEY` other links already
+    /// announce the same key.
+    pub duplicate_key_rejected: u64,
     /// HELLOs announcing a changed key, dropped by the per-link rekey limit.
     pub hello_rekey_limited: u64,
 }
@@ -376,7 +377,6 @@ pub struct Node<R, V, S> {
     origin: KeyedLimiter<(KeyId, u8)>,
     relay_budget: TokenBucket,
     key_rotated_at: Instant,
-    last_duplicate_disconnect: Option<Instant>,
     incident: Option<Incident>,
     pending: BTreeMap<DedupKey, PendingRelay>,
     timers: BTreeSet<(Instant, DedupKey)>,
@@ -417,7 +417,6 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             origin: KeyedLimiter::new(config.origin_table_capacity),
             relay_budget: TokenBucket::new(config.relay_budget, now.mono),
             key_rotated_at: now.mono,
-            last_duplicate_disconnect: None,
             incident: None,
             pending: BTreeMap::new(),
             timers: BTreeSet::new(),
@@ -1058,10 +1057,19 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                     bump(&mut self.stats.rate_limited);
                     return;
                 }
+                if peer.hello_key != Some(frame.sender_key_id)
+                    && self.key_links_full(link, frame.sender_key_id)
+                {
+                    bump(&mut self.stats.duplicate_key_rejected);
+                    self.request_disconnect(link);
+                    return;
+                }
+                let Some(peer) = self.peers.get_mut(link) else {
+                    return;
+                };
                 let first = peer.hello_key.is_none();
                 peer.hello_key = Some(frame.sender_key_id);
                 peer.last_hello_rx = Some(now.mono);
-                self.check_duplicate_link(now, link, frame.sender_key_id);
                 if first {
                     self.forward_to_new_link(now, link, frame.sender_key_id);
                 }
@@ -1082,37 +1090,21 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
     }
 
-    /// Two links to the same peer (both GATT roles connected): the node
-    /// with the lower key id drops the link where it is peripheral; the
-    /// other node does nothing, so exactly one link is closed.
+    /// True if `key` is already announced on `MAX_LINKS_PER_KEY` other
+    /// links that are not being closed.
     ///
-    /// The peer key comes from an unauthenticated-to-the-link HELLO, so a
-    /// replayed HELLO can trigger this (`docs/THREAT_MODEL.md`). At most one
-    /// such disconnect happens per `duplicate_link_cooldown_ms`.
-    fn check_duplicate_link(&mut self, now: Now, link: LinkId, peer_key: KeyId) {
-        let my_key = self.key_id();
-        if my_key >= peer_key {
-            return;
-        }
-        if self.last_duplicate_disconnect.is_some_and(|t| {
-            now.mono.saturating_millis_since(t) < self.config.duplicate_link_cooldown_ms
-        }) {
-            return;
-        }
-        let same: Vec<(LinkId, LinkRole)> = self
-            .peers
+    /// Two links to one peer are normal (both GATT roles connected) and are
+    /// both kept. Automatic closing of such duplicates is off until Phase 2:
+    /// the key comes from a HELLO that is not bound to the link, so a
+    /// replayed HELLO could make this node close a genuine link
+    /// (`docs/THREAT_MODEL.md`, HELLO replay). A further link with the same
+    /// key is refused instead; existing links are never closed.
+    fn key_links_full(&self, link: LinkId, key: KeyId) -> bool {
+        self.peers
             .iter()
-            .filter(|p| p.hello_key == Some(peer_key) && !p.disconnect_requested)
-            .map(|p| (p.link, p.role))
-            .collect();
-        if same.len() < 2 || !same.iter().any(|(l, _)| *l == link) {
-            return;
-        }
-        if let Some((victim, _)) = same.iter().find(|(_, r)| *r == LinkRole::Peripheral) {
-            self.last_duplicate_disconnect = Some(now.mono);
-            bump(&mut self.stats.duplicate_link_disconnects);
-            self.request_disconnect(*victim);
-        }
+            .filter(|p| p.link != link && p.hello_key == Some(key) && !p.disconnect_requested)
+            .count()
+            >= MAX_LINKS_PER_KEY
     }
 
     /// Store-and-forward: on the first HELLO of a link, send our own active
