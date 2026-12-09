@@ -171,7 +171,7 @@ impl Default for Config {
             sos_forward_per_link: 16,
             jitter_critical_ms: (10, 100),
             jitter_other_ms: (50, 500),
-            suppress_sos: 6,
+            suppress_sos: 3,
             suppress_ack: 4,
             suppress_status: 3,
             link_queue_capacity: 64,

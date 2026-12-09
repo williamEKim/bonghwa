@@ -1,6 +1,6 @@
 //! Simulator sweeps (`docs/SIMULATOR.md`). Prints Markdown tables.
 //!
-//! `cargo run --release --features sim --example sim_report [s17m|s20|s21|s21m|s22]`
+//! `cargo run --release --features sim --example sim_report [amp|s17m|s20|s20j|s21|s21m|s22]`
 
 use bonghwa_core::IncidentId;
 use bonghwa_core::LateSos;
@@ -164,6 +164,72 @@ fn s20() {
                     mean(&tx) / n as f64,
                     mean(&supp),
                 );
+            }
+        }
+    }
+    println!();
+}
+
+// ---------------------------------------------------------------------
+// S20j: relay jitter sweep
+// ---------------------------------------------------------------------
+
+const JITTERS: [(u64, u64); 5] = [(10, 100), (30, 150), (100, 300), (100, 600), (300, 1_000)];
+
+fn s20j() {
+    println!("### S20j: relay jitter sweep (suppress_sos = 3)\n");
+    println!(
+        "One SOS beacon, max_links 7, TTL 8, `suppress_sos` 3, connection interval 30-100 ms per link. Delivery: share of nodes within TTL + 1 in-range hops that displayed the beacon within 25 s, mean ± 95 % CI over {MSEEDS} seeds (topology changes with the seed). Tx/SOS: SOS frames sent on air (all links) for that one beacon, mean ± 95 % CI. p50/p95: latency over all receptions of all seeds.\n"
+    );
+    println!("| Nodes | Density | Loss | Jitter ms | Delivery | Tx/SOS | p50 ms | p95 ms |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for n in [12usize, 30] {
+        for density in [Density::Complete, Density::Degree(3), Density::Degree(5)] {
+            for loss in [0u32, 50, 200] {
+                for jitter in JITTERS {
+                    let mut deliv = Vec::new();
+                    let mut tx = Vec::new();
+                    let mut lat = Vec::new();
+                    for seed in 0..MSEEDS {
+                        let seed = 20_000 + seed;
+                        let mut p = SimParams::new(seed);
+                        p.link.loss_permille = loss;
+                        p.config.jitter_critical_ms = jitter;
+                        let mut sim = Sim::new(p, n);
+                        let mut rng = adversary_rng(seed, n as u64);
+                        let edges = match density {
+                            Density::Complete => topology::complete(n),
+                            Density::Degree(d) => topology::random_degree(n, d, &mut rng),
+                        };
+                        sim.apply_topology(&edges);
+                        let start = 40_000;
+                        sim.at(start, Script::SendSos(0, sos_request()));
+                        sim.run_until(start + 25_000);
+                        let id = incident(&sim, 0);
+                        let dist = topology::hops(n, &edges, 0);
+                        let eligible: Vec<usize> = (1..n).filter(|i| dist[*i] <= 9).collect();
+                        let got: Vec<u64> = eligible
+                            .iter()
+                            .filter_map(|i| sim.received(*i, id))
+                            .map(|r| r.first_ms - start)
+                            .collect();
+                        deliv.push(got.len() as f64 / eligible.len().max(1) as f64);
+                        lat.extend(got);
+                        tx.push(sim.sos_frames_sent() as f64);
+                    }
+                    lat.sort_unstable();
+                    let (tm, th) = ci95(&tx);
+                    println!(
+                        "| {n} | {} | {} % | {}-{} | {} | {tm:.1} ± {th:.1} | {} | {} |",
+                        density.name(),
+                        loss / 10,
+                        jitter.0,
+                        jitter.1,
+                        fmt_ci(&deliv),
+                        fmt_opt(percentile(&lat, 50)),
+                        fmt_opt(percentile(&lat, 95)),
+                    );
+                }
             }
         }
     }
@@ -744,6 +810,9 @@ fn main() {
     }
     if is("amp") {
         amp();
+    }
+    if is("s20j") {
+        s20j();
     }
     if is("s21m") {
         s21m();

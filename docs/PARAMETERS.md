@@ -42,9 +42,9 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `sos_store_capacity` | `64` | incidents | No basis; estimate. | `core/src/config.rs` | S11, S19, S21, S22 |
 | `sos_store_ttl_ms` | `1800000` | ms | Derived: must not exceed `dedup_ttl_ms` (threat model promise of at most 30 min). | `core/src/config.rs` | S19, S22 |
 | `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst so a new link is not rate-limited by its own store-and-forward. | `core/src/config.rs` | S11, S21 |
-| `jitter_critical_ms` | `10..=100` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
+| `jitter_critical_ms` | `10..=100` | ms | No basis; estimate. Swept in S20j (`docs/SIMULATOR.md`); not changed. | `core/src/config.rs` | S20, S20j |
 | `jitter_other_ms` | `50..=500` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
-| `suppress_sos` | `6` | duplicates | No basis; estimate. Known to be unreachable for small neighborhoods (a node with d links can receive at most d - 1 duplicates before its own relay); to be set from S20. | `core/src/config.rs` | S20 |
+| `suppress_sos` | `3` | duplicates | Maintainer decision (phase 1 hardening, item 5) from S20: k = 2-4 behaved almost the same, 6 was unreachable for most nodes. | `core/src/config.rs` | S20, S20j |
 | `suppress_ack` | `4` | duplicates | No basis; estimate. | `core/src/config.rs` | S20 |
 | `suppress_status` | `3` | duplicates | No basis; estimate. | `core/src/config.rs` | S20 |
 | `link_queue_capacity` | `64` | frames | No basis; estimate. | `core/src/config.rs` | S5, S14 |
