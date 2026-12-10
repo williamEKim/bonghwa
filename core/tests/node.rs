@@ -1349,3 +1349,51 @@ fn verified_frames_outside_the_window_are_counted_per_type() {
     // Relay behavior is unchanged: the late SOS is shown, not relayed.
     assert_eq!(node.stats().late_shown, 1);
 }
+
+#[test]
+fn relay_scheduler_caps_one_ingress_links_waiting_relays() {
+    // Relay budget 1 per 10 s: relays from link 1 wait. Its share of the
+    // scheduler is 25 % of the link queue capacity (16); beyond it the
+    // least important waiting relay, or the newcomer, is dropped.
+    let config = Config {
+        relay_budget: bonghwa_core::Rate {
+            tokens: 1,
+            per_ms: 10_000,
+            burst: 1,
+        },
+        ..Config::default()
+    };
+    let mut rng = SplitMix64::new(90);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let mut node = Node::new(config, now_at(0), rng.clone(), InsecureTestVerifier, signer).unwrap();
+    for l in 1..=2 {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    for fid in 16..32u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), false);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    // All 32 relays become ready at once; the flow keeps 16 (SOS displaces
+    // STATUS, never the other way round) and one of them is sent.
+    node.handle_timeout(now_at(2_000));
+    let s = node.stats();
+    assert_eq!(s.relayed, 1);
+    assert_eq!(s.relay_share_dropped, 16);
+    assert_eq!(node.sizes().relay_ready, 15);
+    // The 15 still waiting are SOS and go out as the budget allows; with the
+    // one already queued, all 16 kept relays reach link 2.
+    let mut sent_sos = 0;
+    for k in 1..=15u64 {
+        node.handle_timeout(now_at(2_000 + k * 10_000));
+        sent_sos += written(&mut node, 2_000 + k * 10_000, 2)
+            .iter()
+            .filter(|f| f.msg_type() == MessageType::Sos)
+            .count();
+    }
+    assert_eq!(sent_sos, 16);
+}
