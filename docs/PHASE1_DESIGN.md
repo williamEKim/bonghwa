@@ -218,7 +218,9 @@ Changes from the draft, by decision:
 | `ACK` `RESPONDER` | A person acknowledges an SOS | 1 | 8 / 12 | required | 6 per min | critical |
 | `ACK` `HEARD` | Automatic "your SOS reached me" | link | 0 / 0 | optional | 1 per incident per link | none |
 | `STATUS` | Code, optional location, optional text <= 120 B | 2 | 4 / 6 | optional | 6 per min, burst 3 | normal |
-| `HELLO` | Link setup | link | 0 / 0 | optional | 1 per 10 s per link | none |
+| `HELLO` | Link setup | link | 0 / 0 | optional | 1 per 10 s per link for the same key; a key change: `hello_rekey`, 1 per 30 s burst 2 per link | none |
+
+`HELLO` limits are per link, not per key. A HELLO with the link's current key closer than `hello_min_interval_ms` (10 s) to the previous one is dropped. A HELLO announcing a key different from the link's current key (after rotation) is exempt from that spacing and is limited instead by the per-link `hello_rekey` bucket (1 per 30 s, burst 2; over it: dropped, counted in `hello_rekey_limited`). Every HELLO is also charged to the link's normal frame budget (5.1 step 4). Code: `Node::handle_link_local`, `core/src/config.rs`.
 
 Per-key origination limits do nothing against an attacker who uses a new key per frame. The real limits against that attacker are the per-link budgets and global budgets in section 5.
 
@@ -344,7 +346,7 @@ Code: `core/src/queue.rs` (`LinkQueue`), `core/src/node.rs` (`enqueue`, `push_re
 
 - Capacity 16 links *(tunable)*. `link_up` beyond capacity returns `LinkRejected`.
 - Per link: `LinkId`, slot index, `max_write_len`, state, claimed `sender_key_id`, buckets, one reassembler, counters, last_rx.
-- Duplicate links to the same peer (both roles connected) are detected after HELLO; the side with the lower `sender_key_id` keeps the link where it is central.
+- Duplicate links to the same peer (both GATT roles connected) are recognized by the HELLO key, and both are kept. Automatic closing of duplicates is off until Phase 2: the key comes from a HELLO that is not bound to the link, so a replayed HELLO could make this node close a genuine link (`docs/THREAT_MODEL.md`, HELLO replay). At most `MAX_LINKS_PER_KEY` (2) links that are not being closed may announce one key. A HELLO that would make a third link announce that key is refused: the node counts `duplicate_key_rejected` and requests a disconnect of that third link. Existing links are never closed for this. Code: `Node::key_links_full`, `core/src/peers.rs`.
 - "Per peer" means per link until there is stable identity; reconnecting resets per-link buckets (R13).
 
 ---
