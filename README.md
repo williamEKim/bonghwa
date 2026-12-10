@@ -12,6 +12,14 @@
 - It has **not** had an external security review. Do not rely on it for safety until it has.
 - Messages and presence may be observable by nearby radios. See `docs/THREAT_MODEL.md`.
 
+## Limitations
+
+- **Late SOS delivery is best effort.** An SOS older than 20 minutes is never relayed. A device that holds it hands it, for up to 60 minutes, only to devices that connect to it directly; it reaches someone who arrives later only if they come within range of one of those carrier devices. In the simulator, a rescuer arriving 40 minutes after the SOS got it by 60 minutes in 14 of 20 runs when people were spread out, and never before meeting a carrier (`docs/SIMULATOR.md`, S23).
+- Delivery while the app is force-quit on iOS is not guaranteed (`docs/SPIKE0.md`).
+- Anyone can send a validly signed fake SOS. A received SOS is a report from a nearby device, not a verified emergency (`docs/THREAT_MODEL.md`).
+- Several attacker devices sending spam can delay or block delivery near them; the limits measured so far are in `docs/THREAT_MODEL.md` and `docs/SIMULATOR.md`.
+- All delivery and latency numbers come from a simulator, not from field tests.
+
 ## What it is
 
 A small, embeddable framework (not just an app) that lets nearby phones discover each other and relay short emergency messages over Bluetooth Low Energy, with no internet or cellular network.

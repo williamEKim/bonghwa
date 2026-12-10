@@ -1,11 +1,11 @@
 # Simulator
 
-Deterministic discrete-event simulator in `core/src/sim/` (feature `sim`). Scenario tests S1-S19 are in `core/tests/sim.rs`; the sweeps (S17m, S20, S20j, S21, S21m, S22, S23, AMP) are in `core/examples/sim_report.rs`:
+Deterministic discrete-event simulator in `core/src/sim/` (feature `sim`). Scenario tests S1-S19 are in `core/tests/sim.rs`; the sweeps (FAIR, S17m, S20, S20j, S21, S21m, S22, S23, AMP) are in `core/examples/sim_report.rs`:
 
 ```
 cargo test --release --features sim --test sim -- --nocapture
 cargo run --release --features sim --example sim_report        # all sweeps
-cargo run --release --features sim --example sim_report s22    # one: amp s17m s20 s20j s21 s21m s22 s23
+cargo run --release --features sim --example sim_report s22    # one: amp fair s17m s20 s20j s21 s21m s22 s23
 ```
 
 **The simulator checks relay logic and compares options under stated assumptions. Its numbers are not predictions of field delivery or latency** (`docs/THREAT_MODEL.md`, R10).
@@ -39,6 +39,7 @@ cargo run --release --features sim --example sim_report s22    # one: amp s17m s
 | Per-link frame budgets are exact token buckets and the attacker is not paced | A real link carries at most a few frames per connection event; the attacker shares the same radio | The spam results (S17m, S21m, AMP) are upper bounds on attacker throughput, and the frame-budget saturation in finding 1b may come earlier or later on real links. |
 | Adversaries send without pacing | Attackers are limited by the same radio | Attack rates are upper bounds. |
 | Signing and verification are free | Ed25519 verification costs CPU on every hop | No CPU or battery model. |
+| Sender pacing and receiver budgets are exact token buckets with the same parameters, and a frame arrives 2-5 ms after its connection event | Stacks buffer writes and may deliver several in one burst; a suspended app delivers its backlog at once; clocks drift; another app version may use other budgets | Pacing (burst 12 against the receiver's 16) never overflows the receiver's budget in the simulator. On real links it may, and the overflow is dropped at random again, as before pacing. |
 
 ## 3. Scenarios
 
@@ -73,8 +74,80 @@ S1-S19 are defined in `docs/PHASE1_DESIGN.md` section 6. Notes on how they are r
 | S22 | Q16 options compared, 20 seeds | numbers below |
 | S23 | Scattering carriers, rescuer arrives after the relay window (mobility model in section 1) | numbers below |
 | AMP | Cost of replaying frames whose dedup entries were evicted | numbers below |
+| FAIR | S21 "own link + M" (1, 4 devices) and S17 (1, 5 devices) on the S21m and S17m seeds: shown, delivery, latency, verifications per spam frame | numbers below |
 
 ## 4. Results
+
+### Phase 1 fairness (branch `phase1-fair`)
+
+Measured locally on 2026-12-10. Steps, each a commit: **before** = start of the branch (end of `phase1-harden`); **+suppression** = duplicates count once per link and per HELLO key toward relay suppression; **+fair** = outbound pacing to the peer's frame budget, deficit round robin per ingress link in link queues, round robin per ingress link for the relay budget, frame budget charged before decoding, queued frames not sent to a peer that already sent them; **+store** = a link at its SOS store share evicts its own entry (fewest confirming links, then oldest) instead of refusing. Seeds are fixed, so the numbers reproduce.
+
+#### FAIR
+
+S21: line V(0) - M(1) - X(2), every key-churn SOS spam device (2/s) in range of M and X from 5 s; V sends at 10 min and dies 70 s later; L links to X at 12 min; read at 13 min. S17: 20 nodes, average degree 4, each device a key-churn SOS and a STATUS spammer (50/s each) next to three nodes; genuine SOS from node 19 at 60 s; run 5 min; delivery over honest nodes within 9 hops. Latency: from the SOS to the first display, over all (node, seed) displays. Verify/spam: signature verifications summed over honest nodes divided by spam frames generated. Relay drops: relays dropped for the budget or a full scheduler share, per node. Frame budget drops: frames dropped by per-link inbound frame budgets, per node. 20 seeds.
+
+| Case | Devices | Step | Genuine shown | Delivery | Latency p50 | Latency p95 | Verify/spam | Relay drops/node | Frame budget drops/node |
+|---|---|---|---|---|---|---|---|---|---|
+| S21 own link + M | 1 | before | X 20/20 [0.84, 1.00] | L 16/20 [0.58, 0.92] | 136 ms | 192 ms | 2.113 | 0 | 0 |
+| S21 own link + M | 1 | +suppression | X 20/20 [0.84, 1.00] | L 16/20 [0.58, 0.92] | 136 ms | 192 ms | 2.113 | 0 | 0 |
+| S21 own link + M | 1 | +fair | X 20/20 [0.84, 1.00] | L 20/20 [0.84, 1.00] | 135 ms | 191 ms | 2.114 | 0 | 0 |
+| S21 own link + M | 1 | +store | X 20/20 [0.84, 1.00] | **L 5/20 [0.11, 0.47]** | 135 ms | 191 ms | 2.114 | 0 | 0 |
+| S21 own link + M | 4 | before | X 12/20 [0.39, 0.78] | L 0/20 [0.00, 0.16] | 108 ms | 60.2 s | 2.046 | 0 | 1513 |
+| S21 own link + M | 4 | +suppression | X 12/20 [0.39, 0.78] | L 0/20 [0.00, 0.16] | 108 ms | 60.2 s | 2.046 | 0 | 1513 |
+| S21 own link + M | 4 | +fair | X 20/20 [0.84, 1.00] | L 0/20 [0.00, 0.16] | 602 ms | 1322 ms | 2.045 | 0 | 0 |
+| S21 own link + M | 4 | +store | X 20/20 [0.84, 1.00] | L 0/20 [0.00, 0.16] | 602 ms | 1322 ms | 2.045 | 0 | 0 |
+| S17 | 1 | before | full 14/20 [0.48, 0.85] | 0.982 ± 0.014 | 181 ms | 30.2 s | 3.247 | 12 | 5855 |
+| S17 | 1 | +suppression | full 18/20 [0.70, 0.97] | 0.992 ± 0.011 | 201 ms | 30.2 s | 3.248 | 11 | 5861 |
+| S17 | 1 | +fair | full 18/20 [0.70, 0.97] | 0.995 ± 0.007 | 329 ms | 6487 ms | 3.192 | 20 | 4129 |
+| S17 | 1 | +store | full 19/20 [0.76, 0.99] | 0.997 ± 0.005 | 290 ms | 7964 ms | 3.188 | 19 | 4129 |
+| S17 | 5 | before | full 0/20 [0.00, 0.16] | 0.808 ± 0.074 | 30.0 s | 180.3 s | 1.480 | 6161 | 26664 |
+| S17 | 5 | +suppression | full 2/20 [0.03, 0.30] | 0.747 ± 0.115 | 413 ms | 180.1 s | 1.480 | 6159 | 26661 |
+| S17 | 5 | +fair | full 5/20 [0.11, 0.47] | 0.905 ± 0.034 | 12.0 s | 184.9 s | 1.007 | 2311 | 22520 |
+| S17 | 5 | +store | full 10/20 [0.30, 0.70] | 0.939 ± 0.039 | 9808 ms | 185.5 s | 1.007 | 2309 | 22520 |
+
+Reading:
+- **+fair, S21 4 devices:** before, M relayed 8 spam frames/s to X and X's budget for that link took 4/s, dropping frames at random, the genuine SOS among them; M's queue was never full, so the drop happened at the receiver, where no scheduling applies. Pacing moves the backlog into M's queue, where the genuine flow gets its turn: shown 20/20, p95 60 s to 1.3 s, frame budget drops at X 0. The price is queueing delay (p50 108 ms to 602 ms).
+- **+fair, S17 5 devices:** delivery 0.81 to 0.91, verifications per spam frame 1.48 to 1.01 (fewer spam frames cross honest links). p50 fell from 30 s to 12 s but p95 is unchanged at about 180 s: in about a quarter of the runs a node gets the SOS only from a later beacon. +suppression alone gave p50 0.4 s with delivery 0.75. +store raised delivery to 0.94 and full delivery to 10/20 (5/20 with +fair); why was not investigated (the S17 nodes do not move; links that are dropped and re-formed receive stored beacons). The confidence intervals of +suppression, +fair, and +store overlap for delivery.
+- **+store, S21 1 device:** the late link L lost the genuine SOS (20/20 to 5/20). Cause: S21m finding 2 below.
+- Verify/spam in S21 is about 2 (each spam frame is verified at M and at X) in every step: X and M verify everything that arrives directly from a spam device, within its link budget.
+
+#### S21m after +fair and after +store
+
+| Spam path | Devices | Step | X displayed genuine | X stored genuine | L received |
+|---|---|---|---|---|---|
+| via M | 1 | +fair | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] | 0/20 [0.00, 0.16] |
+| via M | 4 | +fair | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] | 0/20 [0.00, 0.16] |
+| via M | 5 | +fair | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] | 0/20 [0.00, 0.16] |
+| own link | 1, 4, 5 | +fair | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] |
+| own link + M | 1 | +fair | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] |
+| own link + M | 4 | +fair | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] |
+| own link + M | 5 | +fair | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 6/20 [0.15, 0.52] |
+| via M | 1, 4, 5 | +store | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] | 0/20 [0.00, 0.16] |
+| own link | 1, 4, 5 | +store | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] |
+| own link + M | 1 | +store | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 5/20 [0.11, 0.47] |
+| own link + M | 4 | +store | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 0/20 [0.00, 0.16] |
+| own link + M | 5 | +store | 20/20 [0.84, 1.00] | 20/20 [0.84, 1.00] | 6/20 [0.15, 0.52] |
+
+Before this branch, via M was shown at 20/20, 8/20, 9/20 (1, 4, 5 devices) and own link + M at 20/20, 12/20, 7/20. Via M, +store: sampled every 100 ms over seeds 21000-21004, X stores the genuine incident from its first beacon until 4-8 s after its last beacon (64-68 s after the SOS), then later spam on the same link evicts it; before +store it was never stored (the link's share was full and new incidents were refused).
+
+**Experiment, not committed:** store-and-forward selection that alternates between arrival links first and uses "confirmed by two links" only to order entries within a link (+store otherwise): L received 20/20 in every own link and own link + M cell (1, 4, 5 devices); via M unchanged (0/20, not stored).
+
+#### Scenario tests after this branch
+
+| Scenario | Result (end of `phase1-harden` in parentheses) |
+|---|---|
+| S3 loss 0 % | first beacon 0.995, within 5 min 1.000, p50 183 ms, p95 305 ms (same) |
+| S3 loss 10 % | first beacon 1.000, within 5 min 1.000, p50 240 ms, p95 353 ms (0.980, 238 / 361 ms) |
+| S3 loss 30 % | first beacon 0.920, within 5 min 1.000, p50 305 ms, p95 483 ms (0.955, 296 / 484 ms; one seed) |
+| S14 | 349 links, first-beacon delivery 1.000, p50 151 ms, p95 212 ms, 366 SOS frames on air for one beacon (439) |
+| S17, 1 device | delivery 1.000, p50 272 ms, p95 1.3 s (0.947, 308 / 464 ms) |
+| S17, 3 devices | delivery 1.000, p50 10.4 s, p95 89.7 s (1.000, 30.2 / 180 s) |
+| S17, 5 devices | delivery 0.947, p50 16.3 s, p95 80.4 s (0.789, 60.2 / 180 s) |
+| S19 | bridge at 10 min: 5/5; 19 min: 5/5; 25 min: 1/5 (same) |
+
+Not re-measured on this branch: S17m, S20, S20j, AMP, S22, S23. Their tables below describe the end of `phase1-harden`. AMP's "16 verifications per spam frame" was measured before pacing, which lowers it in S17 (1.48 to 1.01 per generated spam frame).
+
+### Phase 1 hardening (branch `phase1-harden`)
 
 Phase 1 hardening (branch `phase1-harden`), measured locally on 2026-12-10. "Before" is the code at the start of the branch (dedup refuses at quota, newest-first store-and-forward, `suppress_sos` 6, no late display); "after" is the end of the branch. Seeds are fixed, so the numbers reproduce. S20 below was measured before this branch and is kept for reference.
 
@@ -353,12 +426,13 @@ Victim sends SOS (3 beacons) and dies at 70 s. Cluster of 4 plus a 3-hop relay l
 
 ## 5. Findings
 
-Status after the phase 1 hardening branch.
+Status after the phase 1 fairness branch.
 
-1. **Relayed spam blackholed a link (S21 "via M", S17). Fixed, with a cost.** A link at its dedup share now evicts its own oldest entry instead of refusing. S21m via M with 1 device: genuine SOS shown at X in 20/20 seeds (0/20 before).
-   - **1b. New bottleneck: the per-link frame budget.** Spam that used to be cut off one hop downstream now flows. A neighbor that relays several spam devices sends more than the receiver's 4 critical frames/s for that link, and the genuine SOS competes with spam inside that budget and inside the neighbor's queue: via M with 4-5 devices, shown at 8-9/20; own link + M with 4 devices, 12/20 (20/20 before). S17 latency rose from about 0.2 s to 30-60 s p50 (later beacons get through). Network work per spam frame rose from about 3 to 16 verifications in AMP. Candidate fix, not implemented: give each ingress link a fair share of the relay budget and of each outgoing queue, so one spam source cannot fill a neighbor's link.
-   - **1c. Replay window under sustained spam.** A link's dedup share turns over in 32 s (critical) or 48 s (normal) at the per-link frame budgets, far below the 25 min replay window. Replays of evicted entries cost at most as much as fresh spam (AMP); SOS replays are stopped by the SOS store. See `docs/THREAT_MODEL.md`, Replay.
-2. **Store-and-forward crowded out (S21 "own link", 4 devices). Fixed for single-link spammers.** Confirmed-by-two-links first, then alternating links, then newest: late link 20/20 (0/20 before). An attacker with two links per device bypasses it (own link + M: 0/20 at 4-5 devices). Spam that shares the genuine beacon's arrival link still fills that link's store share (via M: stored 0/20 before and after).
+1. **Relayed spam blackholed a link (S21 "via M", S17). Fixed in `phase1-harden`, with a cost.** A link at its dedup share evicts its own oldest entry instead of refusing. S21m via M with 1 device: genuine SOS shown at X in 20/20 seeds (0/20 before).
+   - **1b. The per-link frame budget became the bottleneck. Addressed by fair relay (`phase1-fair`).** The receiver dropped a spam-carrying neighbor's excess frames at random. Each node now paces its sends to the peer's frame budget and schedules queued frames and the relay budget per ingress link. S21 own link + M, 4 devices: shown 12/20 to 20/20, p95 60 s to 1.3 s; via M, 4-5 devices: 8-9/20 to 20/20; S17 on the S17m seeds, 5 devices: delivery 0.81 to 0.91. Residual: queueing adds latency (S21 p50 108 to 602 ms); S17 p95 with 5 devices stays about 180 s; each attacker link is one more flow, so k attacker links delay a genuine frame by about k frames per hop; pacing assumes peers run the same budgets.
+   - **1c. Replay window under sustained spam.** A link's dedup share turns over in 32 s (critical) or 48 s (normal) at the per-link frame budgets, far below the 25 min replay window. Replays of evicted entries cost at most as much as fresh spam (AMP); SOS replays are stopped by the SOS store. See `docs/THREAT_MODEL.md`, Replay and Known limits.
+   - **1d. Suppression counted repeats (`phase1-fair`, fixed).** Every byte-identical copy counted toward the suppression threshold, so one link repeating a frame three times cancelled the relay, and a peer on two links counted twice. Copies now count once per link and per HELLO key. S17 with 1 device: full delivery 14/20 to 18/20.
+2. **Store-and-forward crowded out.** Fixed in `phase1-harden` for single-link spammers (own link: late link 20/20). Not fixed for two-link (Sybil) spammers, and **made worse by the store eviction in `phase1-fair`**: a link at its share now evicts its least-confirmed, then oldest entry, which leaves an attacker's share full of spam confirmed by two links, and the selection sends confirmed incidents first (own link + M, 1 device: 20/20 to 5/20; 4 and 5 devices 0/20 and 6/20, unchanged). Via M, the genuine incident is stored while it beacons but is evicted seconds after the last beacon (stored at 13 min: 0/20, unchanged). An uncommitted experiment that alternates arrival links first and uses confirmation only within a link gave 20/20 in all own link and own link + M cells.
 3. **Link slots can be exhausted (S21, 8 devices).** Not addressed; Phase 3 item in `docs/THREAT_MODEL.md` (R-slots).
 4. **Counter suppression barely works (S20); jitter (S20j).** `suppress_sos` is now 3. Longer jitter cuts transmissions per SOS by up to 24 % in complete graphs (30 nodes, 0 % loss: 128.7 to 98.2 from 10-100 ms to 300-1000 ms) and 5-11 % in sparse ones, with no delivery change outside the confidence intervals, while p95 latency grows 3-7x. Jitter was not changed.
 5. **Q16 (S22, S23).** Option (C) is the default. A rescuer arriving after the relay window gets the SOS from a holder it meets directly: S23, 200 m square, 20/20 by 50 min for both arrival times; 400 m square (0.2 expected neighbors), 17/20 (arrival 25 min) and 14/20 (arrival 40 min) by 60 min. Option (A) reaches more in the sparse case (18/20 and 19/20) because late copies keep spreading, which is exactly what lets a recording spread in another place (S22: 4/4 nodes, 6 relays, vs 1/4 and 0 for C). Same-place replays are no longer shown again under C (0 re-displays; 6.0 with the old simulator-only switch), because a late SOS is shown only if the store does not already hold that incident.
