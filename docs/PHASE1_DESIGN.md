@@ -265,12 +265,12 @@ Pairing rules:
 
 1. **Peer lookup.** Unknown `LinkId`: drop.
 2. **Per-link byte budget** on every PDU: 4 KB/s, burst 8 KB *(tunable)*.
-3. **Reassembly, then structural decode** (`wire/`, `frag/`). Failure: drop, `peer.malformed += 1`. More than 8 malformed in 60 s: `Action::Disconnect(link)`.
-4. **Per-link frame budget** by class: critical 4 frames/s burst 16, normal 8 frames/s burst 16 *(tunable)*.
+3. **Reassembly** (`frag/`). Failure: drop, `peer.malformed += 1`. More than 8 malformed in 60 s: `Action::Disconnect(link)`. Fragments skipped after a byte-budget drop are not malformed (`spec/WIRE_FORMAT.md`, "Per-link receive budget").
+4. **Per-link frame budget, then structural decode.** The frame budget is charged on the reassembled bytes, before decoding: the class comes from the raw `type` byte (`TYPE_OFFSET` 2; `tx_class` in `core/src/queue.rs`). Critical (`SOS`, `SOS_CANCEL`, `ACK`): 4 frames/s burst 16; normal (`STATUS`, `HELLO`, and unknown or missing types): 8 frames/s burst 16. These are the v1 minimums; `Config::validate` rejects lower receive budgets. Over budget: drop, counted in `frames_limited` and `rate_limited`, not malformed. A frame that then fails to decode (`wire/`) has already used its token and counts as malformed (step 3 rule). Link-local frames (`HELLO`, `ACK` `HEARD`) leave the pipeline after decoding and are handled separately (verify, freshness, HELLO spacing; 5.7).
 5. **TTL policy.** Clamp `ttl` to `max_ttl(type)` on the local copy (the received bytes are not trusted for this).
 6. **Dedup lookup (read-only).** Key = `(sender_key_id, message_id)`. If present:
-   - Same signed-region digest: record the source link in the entry's link bitmask, `dup_count += 1`. If the copy's TTL is higher than the TTL we relayed with and the entry has not been upgraded, schedule **one** re-relay with the higher TTL and mark it upgraded.
-   - Different digest: drop and count. The entry is unchanged.
+   - Same signed-region digest: record the source link in the entry's link bitmask. `dup_count` (`Entry::dup_sources` in `core/src/dedup.rs`) grows by one only for a new source: a link not yet in the bitmask that also does not announce the same HELLO key as a link already in it (`Node::is_new_source`). So each link counts once, the two links of one peer connected in both GATT roles count once together, and the link of the first copy never counts. The HELLO key is unauthenticated before Phase 2; a link that lies about it can only make its own copies count less. If the copy's TTL is higher than the best TTL seen: while the first relay is still pending, that relay is rebuilt with the higher TTL; otherwise **one** re-relay with the higher TTL is scheduled if the entry has not been upgraded and has fewer than 2 relays, and the entry is marked upgraded.
+   - Different digest: drop and count (`id_conflicts`). The entry is unchanged.
    - Stop.
 7. **Verify** with the injected `Verifier`. `Invalid`: drop, `peer.invalid_sig += 1`. Nothing is cached.
 8. **Freshness** (5.3). Outside the hard window: drop. Nothing is cached.
