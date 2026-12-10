@@ -7,6 +7,8 @@
 //! dedup partitions, the SOS store, and the store-and-forward list. The code
 //! paths are the same as with the defaults; only the bounds are smaller.
 
+pub mod sos_store;
+
 use arbitrary::Arbitrary;
 use bonghwa_core::Signer;
 use bonghwa_core::auth::{InsecureTestSigner, InsecureTestVerifier};

@@ -412,6 +412,7 @@ The simulator verifies logic, not radio performance (R10).
 | `link_pdu_decode` | 1 | raw bytes | no panic; header round-trip |
 | `reassembly` | 1 | MTU + sequence of `(time delta, pdu)` | no panic; buffer `<= 315`; complete frames equal the sent bytes when input is a valid fragmentation |
 | `node_inputs` | 2 | sequence of link events, PDUs, time steps, app commands | no panic; all caps hold |
+| `sos_store` | `phase1-fair` | store size and share, sequence of offers, cancels, duplicate notes, link-downs, time steps, store-and-forward selections | no panic; share and capacity hold; held incidents and their state match a shadow model; `forwardable` returns exactly the model's order (arrival links take turns; within a link, delivered over two or more links first, then newest) |
 
 CI: `cargo +nightly fuzz build` on every push; 60 s run per target on `main`.
 
