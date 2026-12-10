@@ -1,6 +1,6 @@
 //! Simulator sweeps (`docs/SIMULATOR.md`). Prints Markdown tables.
 //!
-//! `cargo run --release --features sim --example sim_report [amp|s17m|s20|s20j|s21|s21m|s22|s23]`
+//! `cargo run --release --features sim --example sim_report [amp|fair|s17m|s20|s20j|s21|s21m|s22|s23]`
 
 use bonghwa_core::IncidentId;
 use bonghwa_core::config::Config;
@@ -928,10 +928,160 @@ fn s23() {
     println!();
 }
 
+// ---------------------------------------------------------------------
+// FAIR: ingress-fair relay comparison (S21 own link + M, S17)
+// ---------------------------------------------------------------------
+
+/// Frames a spammer generates from `start` to `end` inclusive (it signs a
+/// frame every tick whether or not it has links).
+fn spam_frames(start: u64, end: u64, interval: u64, per_tick: u64) -> u64 {
+    if end < start {
+        return 0;
+    }
+    ((end - start) / interval + 1) * per_tick
+}
+
+fn fmt_pct(sorted: &[u64]) -> String {
+    let f = |p| {
+        percentile(sorted, p).map_or("-".to_string(), |v| {
+            if v >= 10_000 {
+                format!("{:.1} s", v as f64 / 1000.0)
+            } else {
+                format!("{v} ms")
+            }
+        })
+    };
+    format!("{} | {}", f(50), f(95))
+}
+
+/// S21 "own link + M" (every spam device in range of M and X) and S17,
+/// with the seeds of S21m and S17m. Prints one row per case.
+fn fair() {
+    println!("### FAIR: ingress-fair relay, S21 own link + M and S17\n");
+    println!(
+        "S21: line V(0) - M(1) - X(2), every key-churn SOS spam device (2/s) in range of M and X from 5 s; V sends at 10 min and dies 70 s later; L links to X at 12 min; read at 13 min. S17: 20 nodes, average degree 4, each device a key-churn SOS and a STATUS spammer (50/s each) next to three nodes; genuine SOS from node 19 at 60 s; run 5 min; delivery over honest nodes within 9 hops. Latency: from the SOS to the first display, over all (node, seed) displays. Verify/spam: signature verifications summed over honest nodes divided by spam frames generated. {MSEEDS} seeds (same as S21m and S17m).\n"
+    );
+    println!(
+        "| Case | Devices | Genuine shown | Delivery | Latency p50 | Latency p95 | Verify/spam | Relay budget drops/node | Frame budget drops/node |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for devices in [1usize, 4] {
+        let (mut shown, mut late) = (0, 0);
+        let mut lat = Vec::new();
+        let (mut ver, mut spam, mut bdrop, mut fdrop) = (0u64, 0u64, 0u64, 0u64);
+        for seed in 0..MSEEDS {
+            let seed = 21_000 + seed;
+            let mut sim = Sim::new(SimParams::new(seed), 4);
+            sim.apply_topology(&topology::line(3));
+            for d in 0..devices {
+                let mut s =
+                    Spammer::new(SpamKind::Sos, true, 1, 500, adversary_rng(seed, d as u64));
+                s.start_ms = 5_000;
+                let a = sim.add_adversary(Box::new(s));
+                sim.in_range_at(a, 1, 0);
+                sim.in_range_at(a, 2, 0);
+            }
+            sim.at(10 * MIN, Script::SendSos(0, sos_request()));
+            sim.at(10 * MIN + 70_000, Script::Kill(0));
+            sim.in_range_at(2, 3, 12 * MIN);
+            sim.run_until(13 * MIN);
+            let id = incident(&sim, 0);
+            if let Some(r) = sim.received(2, id) {
+                shown += 1;
+                lat.push(r.first_ms - 10 * MIN);
+            }
+            late += u64::from(sim.received(3, id).is_some());
+            for i in 1..4 {
+                let st = sim.node(i).unwrap().stats();
+                ver += st.verifications;
+                bdrop += st.relay_budget_dropped;
+                fdrop += st.rate_limited;
+            }
+            spam += devices as u64 * spam_frames(5_000, 13 * MIN, 500, 1);
+        }
+        lat.sort_unstable();
+        let runs = MSEEDS * 3;
+        println!(
+            "| S21 own link + M | {devices} | X {} | L {} | {} | {:.3} | {:.0} | {:.0} |",
+            fmt_rate(shown, MSEEDS),
+            fmt_rate(late, MSEEDS),
+            fmt_pct(&lat),
+            ver as f64 / spam as f64,
+            bdrop as f64 / runs as f64,
+            fdrop as f64 / runs as f64,
+        );
+    }
+    for devices in [1usize, 5] {
+        let mut deliv = Vec::new();
+        let mut full = 0;
+        let mut lat = Vec::new();
+        let (mut ver, mut spam, mut bdrop, mut fdrop) = (0u64, 0u64, 0u64, 0u64);
+        for seed in 0..MSEEDS {
+            let seed = 17_000 + seed;
+            let n = 20;
+            let mut sim = Sim::new(SimParams::new(seed), n);
+            let mut rng = adversary_rng(seed, 0);
+            let edges = topology::random_degree(n, 4, &mut rng);
+            sim.apply_topology(&edges);
+            for d in 0..devices {
+                for (k, kind) in [SpamKind::Sos, SpamKind::Status].into_iter().enumerate() {
+                    let s = Spammer::new(
+                        kind,
+                        true,
+                        5,
+                        100,
+                        adversary_rng(seed, (d * 2 + k) as u64 + 1),
+                    );
+                    let a = sim.add_adversary(Box::new(s));
+                    for j in 0..3 {
+                        sim.in_range_at(a, (d * 3 + j) % n, 0);
+                    }
+                }
+            }
+            sim.at(60_000, Script::SendSos(n - 1, sos_request()));
+            sim.run_until(60_000 + 5 * MIN);
+            let id = incident(&sim, n - 1);
+            let dist = topology::hops(n, &edges, n - 1);
+            let honest: Vec<usize> = (0..n - 1).filter(|i| dist[*i] <= 9).collect();
+            let mut got = 0;
+            for &i in &honest {
+                if let Some(r) = sim.received(i, id) {
+                    got += 1;
+                    lat.push(r.first_ms - 60_000);
+                }
+            }
+            deliv.push(got as f64 / honest.len().max(1) as f64);
+            full += u64::from(got == honest.len());
+            for i in 0..n {
+                let st = sim.node(i).unwrap().stats();
+                ver += st.verifications;
+                bdrop += st.relay_budget_dropped;
+                fdrop += st.rate_limited;
+            }
+            spam += devices as u64 * 2 * spam_frames(0, 60_000 + 5 * MIN, 100, 5);
+        }
+        lat.sort_unstable();
+        let runs = MSEEDS * 20;
+        println!(
+            "| S17 | {devices} | full {} | {} | {} | {:.3} | {:.0} | {:.0} |",
+            fmt_rate(full, MSEEDS),
+            fmt_ci(&deliv),
+            fmt_pct(&lat),
+            ver as f64 / spam as f64,
+            bdrop as f64 / runs as f64,
+            fdrop as f64 / runs as f64,
+        );
+    }
+    println!();
+}
+
 fn main() {
     let which = std::env::args().nth(1);
     let all = which.is_none();
     let is = |s: &str| all || which.as_deref() == Some(s);
+    if is("fair") {
+        fair();
+    }
     if is("s17m") {
         s17m();
     }
