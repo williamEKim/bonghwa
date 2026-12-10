@@ -284,7 +284,19 @@ Every link has three token buckets on the receiving side. A bucket holds at most
 
 The frame budgets are charged from the raw `type` byte, before the frame is decoded or verified. A frame that later fails to decode has already used its token.
 
-When a charge fails, the receiver drops the PDU (bytes budget) or the whole frame (frame budgets), does not cache or relay it, and counts it in `NodeStats::rate_limited` (and in the per-link counters `bytes_limited` and `frames_limited`). When a PDU of a fragmented frame is dropped for the byte budget, the receiver discards the frame in progress. Later in-sequence fragments of that frame (same `frag_id` and `frag_count`, next `frag_index`) are discarded silently and are not malformed input (the reference implementation counts them in `budget_dropped_fragments`). Any other PDU is handled by the normal reassembly rules. The skip ends after the last fragment of the frame, on a PDU with `frag_index == 0`, on any non-matching PDU, or at `REASSEMBLY_TIMEOUT`. Nothing is sent back to the sender.
+When a charge fails, the receiver drops the PDU (bytes budget) or the whole frame (frame budgets), does not cache or relay it, and counts it in `NodeStats::rate_limited` (and in the per-link counters `bytes_limited` and `frames_limited`). Nothing is sent back to the sender.
+
+Skipping after a byte-budget drop:
+
+- A PDU dropped for the byte budget starts a skip when it belongs to a fragmented frame (`frag_count > 1`) and either has `frag_index == 0` or is the next expected fragment of the frame in progress. The frame in progress, if any, is discarded. The skip remembers the frame's `frag_id`, `frag_count`, and next `frag_index`; it holds no buffer.
+- While a skip is active, a received PDU that is the next in-sequence fragment of the skipped frame (`frag_index > 0`, same `frag_id` and `frag_count`, the expected `frag_index`, not longer than `max_write_len`) is discarded silently. It is not malformed input (the reference implementation counts it in `budget_dropped_fragments`).
+- The skip ends at the first of these:
+  - the last fragment of the frame is skipped, or dropped for the byte budget;
+  - a received PDU with `frag_index == 0`;
+  - any other received PDU that does not match the skip; it is handled by the normal reassembly rules, which may reject it as malformed;
+  - `REASSEMBLY_TIMEOUT`, counted from the frame's first fragment.
+- A PDU dropped for the byte budget that does not match the skipped frame (other `frag_id`, `frag_count`, or `frag_index`; an unfragmented PDU; or a PDU whose link header does not decode) leaves the skip unchanged. If it has `frag_index == 0` and `frag_count > 1`, it instead replaces the skip with a skip of its own frame, counted from that PDU. Either way every skip ends within `REASSEMBLY_TIMEOUT` (2 s) of its frame's first fragment.
+- A PDU dropped for the byte budget that neither starts nor continues a skip changes nothing; in particular a frame in progress that it does not continue is kept.
 
 Rules:
 
