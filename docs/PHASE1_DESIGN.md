@@ -277,7 +277,7 @@ Pairing rules:
 9. **Origination rate limit** per `sender_key_id` (bounded LRU, 256 keys). Over limit: drop.
 10. **Admission quota per source link** (5.4). Over quota: drop.
 11. **Insert into dedup** (only here). Deliver `AppEvent`. Update `SosStore`.
-12. **Relay decision.** If relayable and `ttl > 0`: build the copy with `ttl - 1`, wait jitter (SOS 10-100 ms, others 50-500 ms *(tunable)*). Cancel if `dup_count >= k(type)` by then (STATUS 3, ACK 4, SOS 6 *(tunable)*). Otherwise enqueue to every link not in the entry's bitmask.
+12. **Relay decision.** If relayable and `ttl > 0`: build the copy with `ttl - 1`, wait jitter (SOS 10-100 ms, others 50-500 ms *(tunable)*). Cancel if `dup_count >= k(type)` by then (`suppress_status` 3, `suppress_ack` 4, `suppress_sos` 3 for SOS, SOS_CANCEL, and link-control frames *(tunable)*; `core/src/config.rs`). History: `suppress_sos` was 6 until the S20 sweep showed k = 2-4 behaving almost the same and 6 unreachable for most nodes; the maintainer set it to 3 (`docs/PARAMETERS.md`, commit 6037df5). Otherwise enqueue to every link not in the entry's bitmask.
 
 **Relay count bound:** per frame, a node relays at most twice: the first relay and one TTL upgrade. A third copy with an even higher TTL is counted as a duplicate only. Store-and-forward sends to a *new* link are not counted as relays of the same transmission; they are bounded separately (5.5).
 
