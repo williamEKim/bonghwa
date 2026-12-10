@@ -5,6 +5,14 @@ use core::fmt;
 
 use crate::dedup::MAX_SLOTS;
 
+/// Minimum per-link receive budget for critical frames that a v1 receiver
+/// must accept (`spec/WIRE_FORMAT.md`, "Per-link receive budget").
+pub const V1_MIN_LINK_CRITICAL_FRAMES: Rate = Rate::per_second(4, 16);
+/// Minimum per-link receive budget for normal frames (`spec/WIRE_FORMAT.md`).
+pub const V1_MIN_LINK_NORMAL_FRAMES: Rate = Rate::per_second(8, 16);
+/// Minimum per-link receive budget in bytes (`spec/WIRE_FORMAT.md`).
+pub const V1_MIN_LINK_BYTES: Rate = Rate::per_second(4_096, 8_192);
+
 /// A token-bucket rate: `tokens` per `per_ms` milliseconds, at most `burst`
 /// stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +47,16 @@ pub struct Config {
     pub link_critical_frames: Rate,
     /// Per-link inbound frame budget for STATUS, HELLO.
     pub link_normal_frames: Rate,
+    /// Per-link outbound pacing for SOS, SOS_CANCEL, ACK: this node sends
+    /// no faster than the peer's `link_critical_frames` accepts, so frames
+    /// wait in this node's queue, where they are scheduled fairly, instead
+    /// of being dropped at random by the peer's budget. Must not exceed
+    /// `link_critical_frames` (rate and burst); assumes the peer runs the
+    /// same budgets.
+    pub link_tx_critical_frames: Rate,
+    /// Per-link outbound pacing for STATUS, HELLO. Must not exceed
+    /// `link_normal_frames`.
+    pub link_tx_normal_frames: Rate,
     /// More than this many malformed inputs within `malformed_window_ms`
     /// triggers a disconnect request.
     pub malformed_limit: usize,
@@ -77,7 +95,8 @@ pub struct Config {
     pub freshness_future_s: u32,
     /// Timestamps more than this far in the future are flagged `clock_suspect`.
     pub clock_suspect_future_s: u32,
-    /// Share of a dedup partition or the SOS store one source link may hold.
+    /// Share of a dedup partition, the SOS store, a link queue, or the relay
+    /// scheduler that one source (ingress) link may hold.
     pub link_quota_percent: usize,
     /// SOS store capacity (incidents).
     pub sos_store_capacity: usize,
@@ -134,9 +153,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_links: 16,
-            link_bytes: Rate::per_second(4_096, 8_192),
-            link_critical_frames: Rate::per_second(4, 16),
-            link_normal_frames: Rate::per_second(8, 16),
+            link_bytes: V1_MIN_LINK_BYTES,
+            link_critical_frames: V1_MIN_LINK_CRITICAL_FRAMES,
+            link_normal_frames: V1_MIN_LINK_NORMAL_FRAMES,
+            // Burst below the receiver's 16 leaves room for delivery jitter
+            // (frames sent in one burst may arrive closer together).
+            link_tx_critical_frames: Rate::per_second(4, 12),
+            link_tx_normal_frames: Rate::per_second(8, 12),
             malformed_limit: 8,
             malformed_window_ms: 60_000,
             hello_min_interval_ms: 10_000,
@@ -247,6 +270,18 @@ fn rate_ok(r: &Rate) -> bool {
     r.tokens > 0 && r.per_ms > 0 && r.burst > 0
 }
 
+/// `a` is no faster than `b` (tokens per ms) and its burst is no larger.
+fn rate_le(a: &Rate, b: &Rate) -> bool {
+    u128::from(a.tokens) * u128::from(b.per_ms) <= u128::from(b.tokens) * u128::from(a.per_ms)
+        && a.burst <= b.burst
+}
+
+/// `a` is at least as fast as `min` (tokens per ms) and its burst is no smaller.
+fn rate_ge(a: &Rate, min: &Rate) -> bool {
+    u128::from(a.tokens) * u128::from(min.per_ms) >= u128::from(min.tokens) * u128::from(a.per_ms)
+        && a.burst >= min.burst
+}
+
 impl Config {
     /// SOS store lifetime actually used: `sos_store_ttl_ms`, cut to the
     /// display window (but not below the relay window), so an app that
@@ -277,6 +312,8 @@ impl Config {
             (&self.link_bytes, "link_bytes"),
             (&self.link_critical_frames, "link_critical_frames"),
             (&self.link_normal_frames, "link_normal_frames"),
+            (&self.link_tx_critical_frames, "link_tx_critical_frames"),
+            (&self.link_tx_normal_frames, "link_tx_normal_frames"),
             (&self.hello_rekey, "hello_rekey"),
             (&self.origin_sos, "origin_sos"),
             (&self.origin_cancel, "origin_cancel"),
@@ -286,6 +323,26 @@ impl Config {
         ] {
             check(rate_ok(r), name)?;
         }
+        check(
+            rate_ge(&self.link_critical_frames, &V1_MIN_LINK_CRITICAL_FRAMES),
+            "link_critical_frames (at least the v1 spec minimum, 4/s burst 16)",
+        )?;
+        check(
+            rate_ge(&self.link_normal_frames, &V1_MIN_LINK_NORMAL_FRAMES),
+            "link_normal_frames (at least the v1 spec minimum, 8/s burst 16)",
+        )?;
+        check(
+            rate_ge(&self.link_bytes, &V1_MIN_LINK_BYTES),
+            "link_bytes (at least the v1 spec minimum, 4096 B/s burst 8192)",
+        )?;
+        check(
+            rate_le(&self.link_tx_critical_frames, &self.link_critical_frames),
+            "link_tx_critical_frames (at most link_critical_frames)",
+        )?;
+        check(
+            rate_le(&self.link_tx_normal_frames, &self.link_normal_frames),
+            "link_tx_normal_frames (at most link_normal_frames)",
+        )?;
         check(self.origin_table_capacity > 0, "origin_table_capacity")?;
         check(self.dedup_critical_capacity > 0, "dedup_critical_capacity")?;
         check(self.dedup_normal_capacity > 0, "dedup_normal_capacity")?;
@@ -377,6 +434,95 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(c.effective_sos_store_ttl_ms(), 20 * 60_000);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn pacing_must_not_exceed_the_receive_budget() {
+        let c = Config {
+            link_tx_critical_frames: Rate::per_second(5, 12),
+            ..Config::default()
+        };
+        assert!(c.validate().is_err());
+        let c = Config {
+            link_tx_normal_frames: Rate::per_second(8, 17),
+            ..Config::default()
+        };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn receive_budget_below_the_v1_floor_is_rejected() {
+        let slow = [
+            Config {
+                link_critical_frames: Rate::per_second(3, 16),
+                ..Config::default()
+            },
+            Config {
+                link_normal_frames: Rate::per_second(7, 16),
+                ..Config::default()
+            },
+            Config {
+                link_bytes: Rate::per_second(4_095, 8_192),
+                ..Config::default()
+            },
+        ];
+        for c in slow {
+            assert!(matches!(c.validate(), Err(ConfigError::OutOfRange(_))));
+        }
+    }
+
+    #[test]
+    fn receive_burst_below_the_v1_floor_is_rejected() {
+        let small = [
+            Config {
+                link_critical_frames: Rate::per_second(4, 15),
+                ..Config::default()
+            },
+            Config {
+                link_normal_frames: Rate::per_second(8, 15),
+                ..Config::default()
+            },
+            Config {
+                link_bytes: Rate::per_second(4_096, 8_191),
+                ..Config::default()
+            },
+        ];
+        for c in small {
+            assert!(matches!(c.validate(), Err(ConfigError::OutOfRange(_))));
+        }
+    }
+
+    #[test]
+    fn slower_interval_below_the_v1_floor_is_rejected() {
+        let c = Config {
+            link_critical_frames: Rate {
+                tokens: 4,
+                per_ms: 1_001,
+                burst: 16,
+            },
+            ..Config::default()
+        };
+        assert!(matches!(c.validate(), Err(ConfigError::OutOfRange(_))));
+        let c = Config {
+            link_bytes: Rate {
+                tokens: 4_096,
+                per_ms: 1_001,
+                burst: 8_192,
+            },
+            ..Config::default()
+        };
+        assert!(matches!(c.validate(), Err(ConfigError::OutOfRange(_))));
+    }
+
+    #[test]
+    fn receive_budget_above_the_v1_floor_is_accepted() {
+        let c = Config {
+            link_critical_frames: Rate::per_second(8, 32),
+            link_normal_frames: Rate::per_second(16, 32),
+            link_bytes: Rate::per_second(8_192, 16_384),
+            ..Config::default()
+        };
         c.validate().unwrap();
     }
 

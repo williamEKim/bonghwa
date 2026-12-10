@@ -101,7 +101,9 @@ pub enum Offer {
     Superseded,
     /// Not stored: the incident was cancelled.
     Cancelled,
-    /// Not stored: the source link's quota or the capacity is exhausted.
+    /// Not stored: the source link is at its share, or the store is full and
+    /// the source link already holds at least as many entries as the
+    /// heaviest link.
     Rejected,
 }
 
@@ -110,9 +112,13 @@ pub enum Offer {
 pub struct SosStoreStats {
     /// Entries removed at the end of their lifetime.
     pub expired: u64,
-    /// Entries evicted to make room.
+    /// Entries of the heaviest link evicted because the store was full.
     pub evicted: u64,
-    /// Offers refused by quota or capacity.
+    /// Offers refused because their source link was at its share (a subset
+    /// of `rejected`).
+    pub quota_rejected: u64,
+    /// Offers refused because the source link was at its share or the store
+    /// was full.
     pub rejected: u64,
 }
 
@@ -161,14 +167,23 @@ impl SosStore {
     /// Makes room for a new entry from `slot`. Returns false if the entry
     /// must be rejected.
     ///
-    /// Policy: a link may hold at most its quota. When the store is full,
-    /// the oldest entry of the largest group is evicted, but only if the new
-    /// entry's group is smaller than that group. A flooding link therefore
-    /// only displaces its own entries or those of other heavy contributors.
+    /// Policy: a link may hold at most its quota. A link at its share has
+    /// new incidents refused; incidents it already delivered are still
+    /// updated by newer beacons (that path does not come through here). The
+    /// number of links that delivered an entry is not used: it is not
+    /// evidence that an incident is real. When the store is full, the oldest
+    /// entry of the largest group is evicted, but only if the new entry's
+    /// group is smaller than that group. A flooding link therefore only
+    /// displaces its own entries or those of other heavy contributors.
+    ///
+    /// Eviction inside a share was tried (d8b1d0a) and reverted: spam
+    /// arriving after a genuine incident on the same link pushed it out
+    /// within seconds (docs/SIMULATOR.md).
     fn make_room(&mut self, slot: Option<u8>) -> bool {
         let counts = self.group_counts();
         let mine = counts.get(group(slot)).copied().unwrap_or(0);
         if slot.is_some() && mine >= self.quota() {
+            self.stats.quota_rejected += 1;
             return false;
         }
         if self.map.len() < self.capacity {
@@ -304,11 +319,15 @@ impl SosStore {
     /// peer's own key), never cancelled incidents. At most `limit`.
     ///
     /// Order (`docs/THREAT_MODEL.md`, store-and-forward crowding):
-    /// 1. incidents that arrived over at least two distinct links first;
-    /// 2. within that tier, alternate between the links the incidents
-    ///    first arrived on (detached incidents form one more group), so one
-    ///    link cannot fill the list;
-    /// 3. within a link, newest timestamp first.
+    /// 1. alternate between the links the incidents first arrived on
+    ///    (detached incidents form one more group), one incident per link
+    ///    per turn, so one link cannot fill the list;
+    /// 2. within a link, incidents that arrived over at least two distinct
+    ///    links first, then newest timestamp first.
+    ///
+    /// The number of links that delivered an incident is not evidence that
+    /// it is real (an attacker with two links confirms its own spam), so it
+    /// never lets one link's incidents go ahead of another link's turn.
     pub fn forwardable(
         &self,
         now_unix: u32,
@@ -316,9 +335,8 @@ impl SosStore {
         exclude: Option<KeyId>,
         limit: usize,
     ) -> Vec<StoredBeacon> {
-        // tier -> group -> beacons (newest first after sorting)
-        let mut tiers: [BTreeMap<usize, Vec<(&SosKey, &StoredBeacon)>>; 2] =
-            [BTreeMap::new(), BTreeMap::new()];
+        // group -> (confirmed, beacon); sorted per group below
+        let mut groups: BTreeMap<usize, Vec<(&SosKey, &StoredBeacon, bool)>> = BTreeMap::new();
         for (k, s) in &self.map {
             let State::Active(b) = &s.state else {
                 continue;
@@ -329,37 +347,38 @@ impl SosStore {
             {
                 continue;
             }
-            let tier = usize::from(s.link_count < 2);
-            if let Some(t) = tiers.get_mut(tier) {
-                t.entry(group(s.source_slot)).or_default().push((k, b));
-            }
+            groups
+                .entry(group(s.source_slot))
+                .or_default()
+                .push((k, b, s.link_count >= 2));
         }
+        let mut iters: Vec<std::vec::IntoIter<(&SosKey, &StoredBeacon, bool)>> = groups
+            .into_values()
+            .map(|mut v| {
+                v.sort_by(|a, b| {
+                    b.2.cmp(&a.2)
+                        .then(b.1.timestamp.cmp(&a.1.timestamp))
+                        .then(a.0.cmp(b.0))
+                });
+                v.into_iter()
+            })
+            .collect();
         let mut out = Vec::new();
-        for tier in tiers {
-            let mut groups: Vec<std::vec::IntoIter<(&SosKey, &StoredBeacon)>> = tier
-                .into_values()
-                .map(|mut v| {
-                    v.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(b.0)));
-                    v.into_iter()
-                })
-                .collect();
-            loop {
-                let mut progressed = false;
-                for g in &mut groups {
-                    if out.len() >= limit {
-                        return out;
-                    }
-                    if let Some((_, b)) = g.next() {
-                        out.push(b.clone());
-                        progressed = true;
-                    }
+        loop {
+            let mut progressed = false;
+            for g in &mut iters {
+                if out.len() >= limit {
+                    return out;
                 }
-                if !progressed {
-                    break;
+                if let Some((_, b, _)) = g.next() {
+                    out.push(b.clone());
+                    progressed = true;
                 }
             }
+            if !progressed {
+                return out;
+            }
         }
-        out
     }
 
     /// Active (not cancelled) beacons with a timestamp within `past_s` of
@@ -408,6 +427,17 @@ impl SosStore {
     /// Counters.
     pub fn stats(&self) -> SosStoreStats {
         self.stats
+    }
+
+    /// Entries (active and cancelled) attributed to each source slot.
+    pub fn occupancy_by_slot(&self) -> [usize; MAX_SLOTS] {
+        let counts = self.group_counts();
+        core::array::from_fn(|i| counts.get(i).copied().unwrap_or(0))
+    }
+
+    /// Entries one source slot may hold.
+    pub fn link_quota(&self) -> usize {
+        self.quota()
     }
 }
 
@@ -495,20 +525,99 @@ mod tests {
         let mut s = SosStore::new(4, 1_000_000, 50);
         assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), Some(0)), Offer::New);
         assert_eq!(s.offer(t(1), key(2), beacon(0, 1, 1), Some(0)), Offer::New);
+        // Slot 0 at its share: a new incident is refused, nothing is evicted.
         assert_eq!(
             s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)),
             Offer::Rejected
         );
+        assert!(s.has_active(&key(1)) && s.has_active(&key(2)));
+        assert_eq!(s.stats().quota_rejected, 1);
+        assert_eq!(s.stats().rejected, 1);
         assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(1)), Offer::New);
         assert_eq!(s.offer(t(4), key(5), beacon(0, 1, 1), Some(1)), Offer::New);
-        // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest of slot 0.
+        // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest
+        // of slot 0 (key 1).
         assert_eq!(s.offer(t(5), key(6), beacon(0, 1, 1), Some(2)), Offer::New);
-        assert_eq!(s.peek(&key(1), 0), Peek::Accept); // key 1 evicted
+        assert_eq!(s.peek(&key(1), 0), Peek::Accept);
         assert_eq!(s.stats().evicted, 1);
+        // Detached entries fill the store; a link no lighter than the
+        // heaviest group is refused.
+        let mut s = SosStore::new(2, 1_000_000, 50);
+        assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), None), Offer::New);
+        assert_eq!(s.offer(t(0), key(2), beacon(0, 1, 1), None), Offer::New);
+        assert_eq!(s.offer(t(1), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
+        s.forget_slot(0);
+        assert_eq!(
+            s.offer(t(2), key(4), beacon(0, 1, 1), None),
+            Offer::Rejected
+        );
+        assert_eq!(s.stats().rejected, 1);
+        assert_eq!(s.stats().quota_rejected, 0);
     }
 
     #[test]
-    fn forwardable_alternates_links_and_prefers_confirmed() {
+    fn full_share_refuses_new_incidents_and_keeps_existing() {
+        // capacity 64, quota 25 % = 16 per link
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        for n in 0..16u8 {
+            assert_eq!(
+                s.offer(t(u64::from(n)), key(n), beacon(0, 1, n), Some(0)),
+                Offer::New
+            );
+        }
+        assert_eq!(
+            s.offer(t(20), key(100), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        for n in 0..16u8 {
+            assert!(s.has_active(&key(n)));
+        }
+        assert!(!s.has_active(&key(100)));
+        // Another link still has its own share.
+        assert_eq!(
+            s.offer(t(21), key(101), beacon(0, 1, 1), Some(1)),
+            Offer::New
+        );
+        assert_eq!(s.stats().rejected, 1);
+        assert_eq!(s.stats().quota_rejected, 1);
+        // Confirmation over another link does not change the refusal.
+        s.note_link(&key(0), 5);
+        assert_eq!(
+            s.offer(t(22), key(102), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        assert_eq!(s.stats().rejected, 2);
+        assert_eq!(s.stats().quota_rejected, 2);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+    }
+
+    #[test]
+    fn full_share_still_updates_a_stored_incident() {
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        for n in 0..16u8 {
+            s.offer(t(u64::from(n)), key(n), beacon(0, 1, n), Some(0));
+        }
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        assert_eq!(
+            s.offer(t(30), key(3), beacon(1, 2, 3), Some(0)),
+            Offer::Updated
+        );
+        assert_eq!(s.peek(&key(3), 1), Peek::Superseded);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        // The same incident arriving on another link updates it too and
+        // does not move it into that link's share.
+        assert_eq!(
+            s.offer(t(31), key(4), beacon(1, 2, 4), Some(3)),
+            Offer::Updated
+        );
+        assert_eq!(s.peek(&key(4), 1), Peek::Superseded);
+        assert_eq!(s.occupancy_by_slot()[3], 0);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        assert_eq!(s.stats().rejected, 0);
+    }
+
+    #[test]
+    fn forwardable_alternates_links_and_orders_within_a_link() {
         let mut s = SosStore::new(64, 1_000_000, 100);
         // Link 0 floods ten newer incidents; link 1 has one older incident.
         for n in 0..10u8 {
@@ -523,13 +632,9 @@ mod tests {
         let f = s.forwardable(2_100, 1_200, None, 2);
         let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
         assert_eq!(ts, vec![2_009, 1_000], "one per link before newest-first");
-        // An incident also heard on a second link goes first.
-        s.offer(t(1), key(12), beacon(0, 2_002, 2), Some(3));
-        let f = s.forwardable(2_100, 1_200, None, 3);
-        let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
-        assert_eq!(ts, vec![2_002, 2_009, 1_000]);
-        // A duplicate noted on another link counts the same way.
-        s.note_link(&key(1), 4);
+        // Within link 0, an incident also heard on a second link goes first,
+        // but it does not take link 1's turn.
+        s.note_link(&key(12), 3);
         let f = s.forwardable(2_100, 1_200, None, 3);
         let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
         assert_eq!(ts, vec![2_002, 1_000, 2_009]);
@@ -542,9 +647,36 @@ mod tests {
             f.iter()
                 .all(|b| b.timestamp != 2_002 && b.timestamp != 1_000)
         );
-        // Link-down keeps the confirmation count; the incident is detached.
+        // Link-down detaches the incidents; they stay offered.
         s.forget_slot(0);
         assert_eq!(s.forwardable(2_100, 1_200, None, 64).len(), 9);
+    }
+
+    #[test]
+    fn spam_confirmed_over_two_links_does_not_go_before_a_genuine_sos() {
+        // Sybil: the attacker's spam arrives on its own links 2 and 3 (each
+        // incident on both, so "confirmed by two links"); the genuine SOS
+        // arrived once, on link 5 (after the attacker's links in group
+        // order), and is older than all of the spam.
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        s.offer(t(0), key(1), beacon(0, 1_000, 1), Some(5));
+        for n in 0..16u8 {
+            let k = key(100 + n);
+            s.offer(t(1), k, beacon(0, 1_500 + u32::from(n), n), Some(2));
+            s.note_link(&k, 3);
+        }
+        for n in 0..16u8 {
+            let k = key(200 + n);
+            s.offer(t(1), k, beacon(0, 1_500 + u32::from(n), n), Some(3));
+            s.note_link(&k, 2);
+        }
+        // The genuine SOS goes out in the first turn (one entry per link),
+        // after at most one entry from each attacker link.
+        let f = s.forwardable(2_000, 1_200, None, 16);
+        assert_eq!(f.len(), 16);
+        assert_eq!(f.iter().position(|b| b.timestamp == 1_000), Some(2));
+        let f = s.forwardable(2_000, 1_200, None, 3);
+        assert!(f.iter().any(|b| b.timestamp == 1_000));
     }
 
     #[test]

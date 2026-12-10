@@ -44,8 +44,8 @@ pub use error::{DecodeError, EncodeError, FragError, ReassemblyError};
 pub use events::DroppedEvents;
 pub use ids::{IncidentId, KeyId, MessageId, PublicKey};
 pub use node::{
-    Action, AppEvent, Node, NodeError, NodeStats, SendError, Sizes, SosRef, SosRequest,
-    StatusRequest, StoredSos,
+    Action, AppEvent, ClockStats, Node, NodeError, NodeStats, PerType, SendError, Sizes, SosRef,
+    SosRequest, StatusRequest, StoredSos,
 };
 pub use peers::{LinkId, LinkRejected, LinkRole};
 pub use rng::RandomSource;

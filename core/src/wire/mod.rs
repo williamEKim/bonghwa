@@ -19,7 +19,7 @@ pub mod link;
 pub mod payload;
 mod reader;
 
-pub use frame::{Frame, TTL_OFFSET, signed_region};
+pub use frame::{Frame, TTL_OFFSET, TYPE_OFFSET, signed_region};
 pub use header::{FLAG_ACK_REQUESTED, FLAG_KEY_INCLUDED, Header, MessageType};
 pub use link::{LINK_KIND_MESH_FRAGMENT, LinkHeader, LinkPdu};
 pub use payload::{

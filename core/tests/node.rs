@@ -1085,3 +1085,405 @@ fn late_cancel_is_applied_but_not_relayed() {
     );
     assert!(sos_events(&net.take_events(1)).is_empty());
 }
+
+#[test]
+fn evicted_entries_drop_their_pending_relays() {
+    // Found by the node_inputs fuzzer with a small dedup partition: relays
+    // still waiting for their jitter timer outlived their evicted dedup
+    // entries, so pending relays were bounded only by the inbound rate.
+    let config = Config {
+        dedup_critical_capacity: 4,
+        link_quota_percent: 100,
+        ..Config::default()
+    };
+    let mut rng = SplitMix64::new(6);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let mut node = Node::new(config, now_at(0), rng.clone(), InsecureTestVerifier, signer).unwrap();
+    for l in 1..=2 {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    for fid in 0..10u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+        let s = node.sizes();
+        assert!(s.dedup_critical <= 4);
+        assert!(
+            s.pending_relays <= s.dedup_critical,
+            "{} pending, {} cached",
+            s.pending_relays,
+            s.dedup_critical
+        );
+    }
+    let d = node.dedup_stats();
+    assert_eq!(d.quota_evicted + d.evicted_early, 6);
+}
+
+/// A node with links 1..=5 whose HELLO keys are given (`None`: no HELLO).
+/// Returns the node and the time after the HELLOs.
+fn node_with_peer_keys(keys: &[(u64, Option<&InsecureTestSigner>)]) -> (TestNode, u64) {
+    let mut node = make(60)(0, now_at(0));
+    let t = 1_000;
+    for (fid, (l, key)) in keys.iter().enumerate() {
+        node.link_up(now_at(0), LinkId(*l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+        if let Some(s) = key {
+            let h = hello_frame(s, now_at(t));
+            node.handle_pdu(now_at(t), LinkId(*l), &pdu_of(&h, fid as u8));
+        }
+    }
+    while node.poll_action().is_some() {}
+    while node.poll_event().is_some() {}
+    (node, t)
+}
+
+/// Sends one SOS frame first on `first`, then a copy on each of `copies`,
+/// fires the relay timer, and returns (relayed, suppressed).
+fn relay_after_copies(node: &mut TestNode, t: u64, first: u64, copies: &[u64]) -> (u64, u64) {
+    let origin = InsecureTestSigner::new(&mut SplitMix64::new(61));
+    let f = signed(&origin, UNIX_BASE + 1, 9, sos_payload(9, 0));
+    let mut fid = 100u8;
+    node.handle_pdu(now_at(t), LinkId(first), &pdu_of(&f, fid));
+    for l in copies {
+        fid = fid.wrapping_add(1);
+        node.handle_pdu(now_at(t + 1), LinkId(*l), &pdu_of(&f, fid));
+    }
+    node.handle_timeout(now_at(t + 1_000));
+    let s = node.stats();
+    (s.relayed, s.relay_suppressed)
+}
+
+#[test]
+fn copies_from_both_links_of_one_peer_count_once_for_suppression() {
+    let mut rng = SplitMix64::new(62);
+    let (a, b) = (
+        InsecureTestSigner::new(&mut rng),
+        InsecureTestSigner::new(&mut rng),
+    );
+    // Links 2 and 3 are one peer (both GATT roles, same HELLO key).
+    let (mut node, t) = node_with_peer_keys(&[
+        (1, None),
+        (2, Some(&a)),
+        (3, Some(&a)),
+        (4, Some(&b)),
+        (5, None),
+    ]);
+    // Three copies, but from two sources (peer a, peer b): below 3.
+    assert_eq!(relay_after_copies(&mut node, t, 1, &[2, 3, 4]), (1, 0));
+}
+
+#[test]
+fn repeats_on_one_link_never_reach_the_suppression_threshold() {
+    let (mut node, t) = node_with_peer_keys(&[(1, None), (2, None), (3, None)]);
+    // The source link repeats the frame and one other link sends it ten
+    // times: one source in all.
+    let mut copies = vec![1; 5];
+    copies.extend([2; 10]);
+    assert_eq!(relay_after_copies(&mut node, t, 1, &copies), (1, 0));
+}
+
+#[test]
+fn three_distinct_peers_suppress_the_relay() {
+    let mut rng = SplitMix64::new(63);
+    let s: Vec<InsecureTestSigner> = (0..3).map(|_| InsecureTestSigner::new(&mut rng)).collect();
+    let (mut node, t) = node_with_peer_keys(&[
+        (1, None),
+        (2, Some(&s[0])),
+        (3, Some(&s[1])),
+        (4, Some(&s[2])),
+        (5, None),
+    ]);
+    assert_eq!(relay_after_copies(&mut node, t, 1, &[2, 3, 4]), (0, 1));
+}
+
+// ---------------------------------------------------------------------
+// Ingress-fair relay and outbound pacing
+// ---------------------------------------------------------------------
+
+/// A node with links 1..=n up, actions and events drained.
+fn node_with_links(n: u64) -> TestNode {
+    let mut node = make(70)(0, now_at(0));
+    for l in 1..=n {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    let mut buf = [0u8; 512];
+    for l in 1..=n {
+        while node.poll_transmit(now_at(0), LinkId(l), &mut buf).is_some() {}
+    }
+    while node.poll_action().is_some() {}
+    while node.poll_event().is_some() {}
+    node
+}
+
+/// Frames written on `link` at `t` until `poll_transmit` returns `None`.
+fn written(node: &mut TestNode, t: u64, link: u64) -> Vec<Frame> {
+    let mut buf = [0u8; 512];
+    let mut out = Vec::new();
+    while let Some(n) = node.poll_transmit(now_at(t), LinkId(link), &mut buf) {
+        out.extend(frame_of(&buf[..n]));
+    }
+    out
+}
+
+#[test]
+fn frame_budget_is_charged_before_decoding() {
+    let mut node = node_with_links(1);
+    // SOS-typed garbage: the 17th is dropped by the budget (burst 16)
+    // without being parsed, so it is not counted as malformed.
+    let mut junk = vec![0u8; 40];
+    junk[0] = 9; // bad version
+    junk[bonghwa_core::wire::TYPE_OFFSET] = MessageType::Sos as u8;
+    for fid in 0..17u8 {
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&junk, fid));
+    }
+    let s = node.stats();
+    assert_eq!(s.malformed, 16);
+    assert_eq!(s.rate_limited, 1);
+}
+
+#[test]
+fn outbound_frames_are_paced_to_the_peer_budget() {
+    let mut node = node_with_links(2);
+    let mut rng = SplitMix64::new(71);
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    node.handle_timeout(now_at(1_200));
+    // Burst 12, then wait for tokens at 4 per second.
+    assert_eq!(written(&mut node, 1_200, 2).len(), 12);
+    let wake = node.poll_timeout().unwrap();
+    assert!(wake.as_millis() <= 1_200 + 250, "{wake:?}");
+    while node.poll_action().is_some() {}
+    node.handle_timeout(now_at(1_450));
+    let ready: Vec<_> = core::iter::from_fn(|| node.poll_action()).collect();
+    assert!(ready.contains(&bonghwa_core::Action::LinkReady(LinkId(2))));
+    assert_eq!(written(&mut node, 1_450, 2).len(), 1);
+    assert_eq!(node.stats().relayed, 16);
+}
+
+#[test]
+fn a_busy_ingress_link_does_not_delay_frames_from_another() {
+    // Link 1 sends 16 spam SOS, then link 3 one genuine SOS. On link 2 the
+    // genuine SOS goes out among the first frames, not after the spam
+    // (first-in first-out sent it last, as frame 16).
+    let mut node = node_with_links(3);
+    let mut rng = SplitMix64::new(72);
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(73));
+    let g = signed(&victim, UNIX_BASE + 1, 42, sos_payload(42, 0));
+    // Relay timers fire after 10-100 ms: the genuine relay is queued
+    // after nearly all of the spam.
+    node.handle_pdu(now_at(1_090), LinkId(3), &pdu_of(&g, 99));
+    let mut order = Vec::new();
+    for t in (1_200..6_000).step_by(250) {
+        node.handle_timeout(now_at(t));
+        order.extend(written(&mut node, t, 2));
+    }
+    assert_eq!(order.len(), 17);
+    let pos = order
+        .iter()
+        .position(|f| f.message_id == MessageId([42; 8]))
+        .unwrap();
+    assert!(pos <= 2, "genuine SOS sent as frame {pos}");
+}
+
+#[test]
+fn frames_the_peer_already_sent_are_not_sent_back() {
+    let mut node = node_with_links(3);
+    let mut rng = SplitMix64::new(74);
+    let f = churn_frame(&mut rng, now_at(1_000), true);
+    node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, 1));
+    node.handle_timeout(now_at(1_200));
+    // The relay is queued on links 2 and 3; link 2 then sends the same
+    // frame before we write to it.
+    node.handle_pdu(now_at(1_201), LinkId(2), &pdu_of(&f, 2));
+    assert!(written(&mut node, 1_202, 2).is_empty());
+    assert_eq!(written(&mut node, 1_202, 3).len(), 1);
+    assert_eq!(node.stats().tx_skipped, 1);
+}
+
+#[test]
+fn verified_frames_outside_the_window_are_counted_per_type() {
+    let mut node = node_with_links(1);
+    let s = InsecureTestSigner::new(&mut SplitMix64::new(80));
+    let now_s = UNIX_BASE + 1;
+    let status = |code| {
+        Payload::Status(bonghwa_core::wire::Status {
+            code,
+            location: None,
+            text: None,
+        })
+    };
+    let frames = [
+        signed(&s, now_s - 30 * 60, 1, sos_payload(1, 0)), // late SOS (shown)
+        signed(&s, now_s - 25 * 60, 2, status(StatusCode::SAFE)), // old
+        signed(&s, now_s + 10 * 60, 3, sos_payload(3, 0)), // future
+        signed(&s, now_s + 2 * 60, 4, sos_payload(4, 0)),  // ahead, inside
+    ];
+    // A HELLO stamped 21 minutes ago.
+    let mut hello = Frame::decode(&hello_frame(&s, now_at(1_000))).unwrap();
+    hello.timestamp = now_s - 21 * 60;
+    hello.signature = Vec::new();
+    let stale_hello = s.sign_frame(&hello).unwrap();
+    for (fid, f) in frames.iter().chain([&stale_hello]).enumerate() {
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(f, fid as u8));
+    }
+    // A stale frame with a bad signature is not counted.
+    let mut bad = signed(&s, now_s - 25 * 60, 6, status(StatusCode::SAFE));
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&bad, 9));
+
+    let c = node.clock_stats();
+    assert_eq!(c.too_old.sos, 1);
+    assert_eq!(c.too_old.status, 1);
+    assert_eq!(c.too_old.hello, 1);
+    assert_eq!(c.too_new.sos, 1);
+    assert_eq!(c.ahead_suspect.sos, 1);
+    assert_eq!(c.too_old.total() + c.too_new.total(), 4);
+    // Relay behavior is unchanged: the late SOS is shown, not relayed.
+    assert_eq!(node.stats().late_shown, 1);
+}
+
+#[test]
+fn relay_scheduler_caps_one_ingress_links_waiting_relays() {
+    // Relay budget 1 per 10 s: relays from link 1 wait. Its share of the
+    // scheduler is 25 % of the link queue capacity (16); beyond it the
+    // least important waiting relay, or the newcomer, is dropped.
+    let config = Config {
+        relay_budget: bonghwa_core::Rate {
+            tokens: 1,
+            per_ms: 10_000,
+            burst: 1,
+        },
+        ..Config::default()
+    };
+    let mut rng = SplitMix64::new(90);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let mut node = Node::new(config, now_at(0), rng.clone(), InsecureTestVerifier, signer).unwrap();
+    for l in 1..=2 {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    for fid in 16..32u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), false);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    // All 32 relays become ready at once; the flow keeps 16 (SOS displaces
+    // STATUS, never the other way round) and one of them is sent.
+    node.handle_timeout(now_at(2_000));
+    let s = node.stats();
+    assert_eq!(s.relayed, 1);
+    assert_eq!(s.relay_share_dropped, 16);
+    assert_eq!(node.sizes().relay_ready, 15);
+    // The 15 still waiting are SOS and go out as the budget allows; with the
+    // one already queued, all 16 kept relays reach link 2.
+    let mut sent_sos = 0;
+    for k in 1..=15u64 {
+        node.handle_timeout(now_at(2_000 + k * 10_000));
+        sent_sos += written(&mut node, 2_000 + k * 10_000, 2)
+            .iter()
+            .filter(|f| f.msg_type() == MessageType::Sos)
+            .count();
+    }
+    assert_eq!(sent_sos, 16);
+}
+
+/// The largest STATUS: 120-char text, no public key, fresh signing key.
+fn largest_status_frame(rng: &mut SplitMix64, now: Now) -> Vec<u8> {
+    use bonghwa_core::rng::RandomSource;
+    let signer = InsecureTestSigner::new(rng);
+    let mut id = [0u8; 8];
+    rng.fill(&mut id);
+    id[0] |= 1;
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 3,
+        message_id: MessageId(id),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: now.unix.0,
+        public_key: None,
+        payload: Payload::Status(bonghwa_core::wire::Status {
+            code: StatusCode::HAZARD,
+            location: None,
+            text: Some(Text::new(&"x".repeat(120)).unwrap()),
+        }),
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+#[test]
+fn budget_dropped_fragments_are_not_malformed() {
+    let mut node = make(40)(0, now_at(0));
+    let mut rng = SplitMix64::new(41);
+    node.link_up(now_at(0), LinkId(1), 20, LinkRole::Peripheral)
+        .unwrap();
+    let mut t = 1_000;
+    let mut fid = 0u8;
+    // One PDU every 2 ms is about 10 kB/s, above the 4096 B/s byte budget.
+    for _ in 0..200 {
+        fid = fid.wrapping_add(1);
+        let f = largest_status_frame(&mut rng, now_at(t));
+        for pdu in bonghwa_core::frag::fragment(&f, fid, 20).unwrap() {
+            node.handle_pdu(now_at(t), LinkId(1), &pdu);
+            t += 2;
+        }
+    }
+    let stats = node.stats();
+    let peer = node.peer_stats(LinkId(1)).unwrap();
+    assert_eq!(stats.malformed, 0, "{stats:?}");
+    assert_eq!(peer.malformed, 0, "{peer:?}");
+    assert!(disconnects(&mut node).is_empty());
+    assert!(stats.budget_dropped_fragments > 0, "{stats:?}");
+    assert!(peer.bytes_limited > 0, "{peer:?}");
+    assert!(stats.frames_received > 0, "{stats:?}");
+}
+
+#[test]
+fn paced_relay_over_small_mtu_stays_within_byte_budget() {
+    let mut net = Net::new(2, make(3));
+    let now = now_at(0);
+    net.nodes[0]
+        .link_up(now, LinkId(1), 20, LinkRole::Central)
+        .unwrap();
+    net.nodes[1]
+        .link_up(now, LinkId(0), 20, LinkRole::Peripheral)
+        .unwrap();
+    net.links[0].push(1);
+    net.links[1].push(0);
+    // Two sources feed node 0 over links that are not part of the net.
+    for l in [9, 10] {
+        net.nodes[0]
+            .link_up(now, LinkId(l), WRITE_LEN, LinkRole::Peripheral)
+            .unwrap();
+    }
+    let mut rng = SplitMix64::new(77);
+    let mut fid = 0u8;
+    let mut t = 1_000;
+    while t <= 61_000 {
+        for l in [9, 10] {
+            fid = fid.wrapping_add(1);
+            let f = largest_status_frame(&mut rng, now_at(t));
+            for pdu in bonghwa_core::frag::fragment(&f, fid, usize::from(WRITE_LEN)).unwrap() {
+                net.nodes[0].handle_pdu(now_at(t), LinkId(l), &pdu);
+            }
+        }
+        net.run_until(t);
+        t += 125;
+    }
+    let stats = net.nodes[1].stats();
+    assert_eq!(stats.rate_limited, 0, "{stats:?}");
+    assert_eq!(stats.malformed, 0, "{stats:?}");
+    assert!(net.disconnects[1].is_empty());
+    assert!(stats.frames_received > 400, "{stats:?}");
+}

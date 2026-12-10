@@ -64,6 +64,8 @@ fn config_value(c: &Config, field: &str) -> String {
         "link_bytes" => rate(c.link_bytes),
         "link_critical_frames" => rate(c.link_critical_frames),
         "link_normal_frames" => rate(c.link_normal_frames),
+        "link_tx_critical_frames" => rate(c.link_tx_critical_frames),
+        "link_tx_normal_frames" => rate(c.link_tx_normal_frames),
         "hello_rekey" => rate(c.hello_rekey),
         "malformed_limit" => c.malformed_limit.to_string(),
         "malformed_window_ms" => c.malformed_window_ms.to_string(),

@@ -56,3 +56,17 @@ path = "fuzz_targets/node_inputs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sos_store"
+path = "fuzz_targets/sos_store.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reassembly_budget"
+path = "fuzz_targets/reassembly_budget.rs"
+test = false
+doc = false
+bench = false

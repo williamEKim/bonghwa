@@ -60,3 +60,27 @@ docs/       Threat model, spike results, design notes
 ## How to work
 
 For each phase, first present the design (module layout, key traits, wire-format table) and wait for the maintainer's confirmation before implementing. Write `docs/THREAT_MODEL.md` (one page) during Phase 1: attacker model, what is and is not defended, forged SOS, tracking via identifiers, spam, replay.
+
+## Model stack
+
+Main session runs on Opus (planning, judgment, synthesis). Delegate the rest.
+
+### Delegation rules
+
+- Searching, locating symbols, reading unfamiliar code, summarizing how something works: delegate to the `Explore` subagent (Haiku). Do not read many files in the main session.
+- Implementing a change that has an approved plan: delegate to the `implementer` subagent (Sonnet). Pass it the plan, the exact files, and acceptance criteria.
+- Planning, architecture decisions, debugging unclear failures, reviewing the implementer's result: do these in the main session.
+
+### Workflow
+
+1. Use `Explore` to gather facts about the relevant code.
+2. Write the plan in the main session (use plan mode for non-trivial changes) and wait for approval.
+3. Hand the approved plan to `implementer`.
+4. Review its report and the diff. Run tests yourself before declaring done.
+
+### Notes
+
+- Subagents start with no context: include everything they need in the prompt.
+- Do not delegate a decision. Delegate work whose result can be checked.
+- Check which model a running subagent uses with `/tasks`.
+- Only the main session commits and pushes. Subagents never do.

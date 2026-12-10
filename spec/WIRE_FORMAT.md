@@ -61,6 +61,7 @@ PDUs shorter than 5 bytes are dropped.
 - A buffer whose total length would exceed `MAX_FRAME_LEN` is discarded.
 - A PDU longer than the link's `max_write_len` is dropped and discards the buffer.
 - On the last fragment the buffer is handed to the frame decoder, which must consume it exactly.
+- Fragments that follow a PDU dropped for the byte budget are skipped, not errors; see "Per-link receive budget".
 
 Receivers do not require non-final PDUs to be full. Senders always send them full.
 
@@ -270,6 +271,28 @@ Fields are checked in wire order as they are read: each field's range or reserve
 | 4 | `frag_index < frag_count` | `invalid_frag_index` |
 
 The reassembler checks the PDU length against the link's `max_write_len` before decoding the PDU (`pdu_too_long`).
+
+## Per-link receive budget (normative, v1)
+
+Every link has three token buckets on the receiving side. A bucket holds at most `burst` tokens, gains `rate` tokens per second, and starts full. Each charge takes tokens; if the bucket does not hold enough, the charge fails.
+
+| Budget | Rate | Burst | What is charged |
+|---|---|---|---|
+| Critical frames | 4 frames/s | 16 | One token per reassembled frame whose `type` is `SOS`, `SOS_CANCEL`, or `ACK` |
+| Normal frames | 8 frames/s | 16 | One token per reassembled frame of any other `type` (`STATUS`, `HELLO`, and unknown or missing types) |
+| Bytes | 4096 bytes/s | 8192 | One token per byte of every received link PDU, including the 4-byte link header, charged before reassembly |
+
+The frame budgets are charged from the raw `type` byte, before the frame is decoded or verified. A frame that later fails to decode has already used its token.
+
+When a charge fails, the receiver drops the PDU (bytes budget) or the whole frame (frame budgets), does not cache or relay it, and counts it in `NodeStats::rate_limited` (and in the per-link counters `bytes_limited` and `frames_limited`). When a PDU of a fragmented frame is dropped for the byte budget, the receiver discards the frame in progress. Later in-sequence fragments of that frame (same `frag_id` and `frag_count`, next `frag_index`) are discarded silently and are not malformed input (the reference implementation counts them in `budget_dropped_fragments`). Any other PDU is handled by the normal reassembly rules. The skip ends after the last fragment of the frame, on a PDU with `frag_index == 0`, on any non-matching PDU, or at `REASSEMBLY_TIMEOUT`. Nothing is sent back to the sender.
+
+Rules:
+
+- A v1 receiver MUST accept at least these rates and bursts on every link. It MAY accept more. It MUST NOT advertise or rely on less.
+- A v1 sender MUST NOT send on a link faster than the frame budgets above allow, with the same token bucket semantics (rate and burst). The reference implementation paces with the same rates but a smaller burst of 12 for both frame classes, to absorb delivery jitter. The byte budget is not paced separately: at the largest frame size the frame budgets bind first.
+- These values are protocol constants of version 1. An implementation that uses other values is not v1-conformant on this point. Changing them requires a new protocol version.
+- The values are estimates (`docs/PARAMETERS.md`, "No basis; estimate."), not measurements. Fixing them here is about both ends of a link agreeing on one number, not about the numbers being measured or optimal.
+- There is no way to detect that a peer uses other budgets (for example another protocol version). Phase 2 candidate, not decided: announce the receive budget in HELLO.
 
 ## Test vectors
 

@@ -23,6 +23,14 @@ Rules for apps that embed Bonghwa. They follow from `docs/THREAT_MODEL.md`. This
 - Group `AckReceived` and `StatusReceived` by `(sender or from, incident or content)` and ignore repeats. Under spam, dedup entries are evicted early and a replayed ACK or STATUS can be delivered again (`docs/THREAT_MODEL.md`, Replay).
 - `first_hop` and `Node::peer_key` come from HELLO, which is not bound to the link before Phase 2 (`docs/THREAT_MODEL.md`, HELLO replay). They may be shown as hints ("probably a direct neighbor") but must not drive any trust, blocking, or safety decision.
 
+## Clock
+
+Core checks every frame's timestamp against the device's wall clock (20 min past, 5 min future). A device whose clock is wrong drops or shows as late what other devices send, and its own frames look stale or future to them. Core does not change relay behavior for this; it only counts.
+
+- `Node::clock_stats()` returns, per message type, how many frames with a valid signature were older than the window (`too_old`, including SOS shown as late), newer than the window (`too_new`), or inside the window but more than 60 s ahead (`ahead_suspect`).
+- The app may suggest checking the time settings ("Your phone's time may be wrong; check automatic date and time") when these counts grow for frames from several different senders, for example `too_new` or `too_old` rising while few frames are fresh. One sender with a wrong clock, or an attacker sending old or future frames, also raises them, so treat it as a hint, never as a fact, and never block anything on it.
+- The counters are cumulative since the node was created. Compare snapshots over time.
+
 ## Acknowledgments
 
 - `ACK/HEARD`: "Your SOS reached N nearby devices." Never "help is coming".

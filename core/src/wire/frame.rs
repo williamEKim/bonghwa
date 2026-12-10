@@ -13,6 +13,10 @@ use crate::wire::header::{
 use crate::wire::payload::Payload;
 use crate::wire::reader::Reader;
 
+/// Byte offset of `type` in an encoded frame. The node reads it before
+/// decoding to charge the right per-link frame budget.
+pub const TYPE_OFFSET: usize = 2;
+
 /// Byte offset of `ttl` in an encoded frame. Relays rewrite only this byte.
 pub const TTL_OFFSET: usize = 3;
 

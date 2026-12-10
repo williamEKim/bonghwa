@@ -46,6 +46,9 @@ pub enum LinkRejected {
 pub struct PeerStats {
     /// PDUs dropped by the byte budget.
     pub bytes_limited: u64,
+    /// Fragments discarded because an earlier fragment of the same frame was
+    /// dropped by this node's byte budget (not counted as malformed).
+    pub budget_dropped_fragments: u64,
     /// Frames dropped by the frame budget.
     pub frames_limited: u64,
     /// Malformed PDUs and frames.
@@ -75,6 +78,13 @@ pub struct Peer {
     pub normal: TokenBucket,
     /// Limit on HELLOs that change the link's key.
     pub rekey: TokenBucket,
+    /// Outbound pacing for SOS, SOS_CANCEL, ACK (the peer's critical budget).
+    pub tx_critical: TokenBucket,
+    /// Outbound pacing for STATUS, HELLO (the peer's normal budget).
+    pub tx_normal: TokenBucket,
+    /// Frames are waiting only for pacing tokens: signal `LinkReady` at
+    /// this time.
+    pub tx_wake: Option<Instant>,
     /// Times of recent malformed inputs.
     pub malformed: VecDeque<Instant>,
     /// Key id announced in the peer's last HELLO.
@@ -149,6 +159,9 @@ impl PeerTable {
             critical: TokenBucket::new(config.link_critical_frames, now),
             normal: TokenBucket::new(config.link_normal_frames, now),
             rekey: TokenBucket::new(config.hello_rekey, now),
+            tx_critical: TokenBucket::new(config.link_tx_critical_frames, now),
+            tx_normal: TokenBucket::new(config.link_tx_normal_frames, now),
+            tx_wake: None,
             malformed: VecDeque::new(),
             hello_key: None,
             last_hello_rx: None,

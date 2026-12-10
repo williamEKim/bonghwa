@@ -49,8 +49,12 @@ pub struct Entry {
     pub relays: u8,
     /// A TTL-upgrade relay was scheduled.
     pub upgraded: bool,
-    /// Duplicates received after insertion.
-    pub dup_count: u16,
+    /// Distinct sources that sent a byte-identical copy after insertion,
+    /// for counter-based relay suppression. A source is a link; links that
+    /// announce the same HELLO key (one peer connected in both GATT roles)
+    /// count once, and the source of the first copy never counts. Repeats
+    /// on one link do not count.
+    pub dup_sources: u16,
     /// Peer slots that sent us this frame.
     pub seen_links: u16,
     /// Slot the first copy came from; `None` for own frames.
@@ -101,6 +105,8 @@ struct Part {
     map: BTreeMap<DedupKey, Stored>,
     order: BTreeMap<u64, DedupKey>,
     by_slot: [BTreeMap<u64, DedupKey>; MAX_SLOTS],
+    /// Keys removed since the last `take_removed`.
+    removed: Vec<DedupKey>,
 }
 
 impl Part {
@@ -111,6 +117,7 @@ impl Part {
             map: BTreeMap::new(),
             order: BTreeMap::new(),
             by_slot: core::array::from_fn(|_| BTreeMap::new()),
+            removed: Vec::new(),
         }
     }
 
@@ -126,6 +133,7 @@ impl Part {
         let Some(s) = self.map.remove(key) else {
             return false;
         };
+        self.removed.push(*key);
         self.order.remove(&s.seq);
         if let Some(m) = s
             .entry
@@ -328,6 +336,15 @@ impl DedupCache {
         self.normal.forget_slot(slot);
     }
 
+    /// Keys removed (expired or evicted) since the last call. The node uses
+    /// it to drop pending relays of removed entries, so pending relays never
+    /// outnumber cached entries.
+    pub fn take_removed(&mut self) -> Vec<DedupKey> {
+        let mut v = core::mem::take(&mut self.critical.removed);
+        v.append(&mut self.normal.removed);
+        v
+    }
+
     /// Entries in a partition.
     pub fn len(&self, partition: Partition) -> usize {
         self.part(partition).map.len()
@@ -369,7 +386,7 @@ mod tests {
             best_ttl: 3,
             relays: 0,
             upgraded: false,
-            dup_count: 0,
+            dup_sources: 0,
             seen_links: 0,
             source_slot: slot,
         }
