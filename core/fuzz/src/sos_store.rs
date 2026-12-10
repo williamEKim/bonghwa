@@ -1,12 +1,19 @@
 //! Driver for the `sos_store` fuzz target: arbitrary offers, cancels,
 //! duplicate notes, link-downs, and time steps against one [`SosStore`],
-//! with a shadow model of what the store holds. After every step it checks
-//! the bounds (per-link share, capacity) and that `forwardable` returns
-//! exactly the order the model gives: alternate between source links in
-//! ascending order, one incident per link per turn; within a link,
-//! incidents delivered over two or more links first, then newest
-//! timestamp, then key; never cancelled, TTL 0, excluded, or stale ones.
+//! with a shadow model of what the store holds. The model predicts admission
+//! and eviction: a new incident from a link at its share is refused; when the
+//! store is full the oldest entry of the heaviest group is evicted, or the
+//! offer is refused if its group is not lighter. Expiry is modeled too, so
+//! after every step the key set and the active/cancelled state of store and
+//! model must be equal, and the `rejected`, `quota_rejected`, `evicted`, and
+//! `expired` counters must match. It also checks the bounds (per-link share,
+//! capacity) and that `forwardable` returns exactly the order the model
+//! gives: alternate between source links in ascending order, one incident
+//! per link per turn; within a link, incidents delivered over two or more
+//! links first, then newest timestamp, then key; never cancelled, TTL 0,
+//! excluded, or stale ones.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -57,12 +64,25 @@ pub enum StoreOp {
 #[derive(Debug, Clone)]
 struct Shadow {
     source: Option<u8>,
+    stored_at: u64,
     links: u16,
     link_count: u8,
     active: Option<(u16, u32, u8)>, // seq, timestamp, ttl
 }
 
 impl Shadow {
+    fn new(slot: Option<u8>, now: u64, active: Option<(u16, u32, u8)>) -> Self {
+        let mut m = Self {
+            source: slot,
+            stored_at: now,
+            links: 0,
+            link_count: 0,
+            active,
+        };
+        m.note(slot);
+        m
+    }
+
     fn note(&mut self, slot: Option<u8>) {
         let Some(bit) = slot.map(slot_bit) else {
             return;
@@ -72,6 +92,52 @@ impl Shadow {
             self.link_count = self.link_count.saturating_add(1);
         }
     }
+}
+
+/// Expected outcome of admitting a new entry.
+enum Admit {
+    Insert,
+    Evict(SosKey),
+    Refuse { quota: bool },
+}
+
+fn group(slot: Option<u8>) -> usize {
+    slot.map_or(MAX_SLOTS, usize::from)
+}
+
+fn admit(
+    model: &BTreeMap<SosKey, Shadow>,
+    slot: Option<u8>,
+    capacity: usize,
+    quota: usize,
+) -> Admit {
+    let mut counts = [0usize; MAX_SLOTS + 1];
+    for m in model.values() {
+        counts[group(m.source)] += 1;
+    }
+    let mine = counts[group(slot)];
+    if slot.is_some() && mine >= quota {
+        return Admit::Refuse { quota: true };
+    }
+    if model.len() < capacity {
+        return Admit::Insert;
+    }
+    let (heavy, heavy_count) = counts
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by_key(|&(g, c)| (c, Reverse(g)))
+        .expect("counts is not empty");
+    if mine >= heavy_count {
+        return Admit::Refuse { quota: false };
+    }
+    let victim = model
+        .iter()
+        .filter(|(_, m)| group(m.source) == heavy)
+        .min_by_key(|(k, m)| (m.stored_at, **k))
+        .map(|(k, _)| *k)
+        .expect("heavy group is not empty");
+    Admit::Evict(victim)
 }
 
 fn sos_key(k: u8) -> SosKey {
@@ -111,6 +177,45 @@ fn key_of(b: &StoredBeacon) -> SosKey {
     }
 }
 
+/// Counters the model keeps.
+#[derive(Debug, Default)]
+struct Counts {
+    rejected: u64,
+    quota_rejected: u64,
+    evicted: u64,
+    expired: u64,
+}
+
+fn expire(model: &mut BTreeMap<SosKey, Shadow>, counts: &mut Counts, now: u64, ttl_ms: u64) {
+    let before = model.len();
+    model.retain(|_, m| now.saturating_sub(m.stored_at) < ttl_ms);
+    counts.expired += (before - model.len()) as u64;
+}
+
+/// Applies the predicted admission to the model. Returns false on refusal.
+fn apply_admit(
+    model: &mut BTreeMap<SosKey, Shadow>,
+    counts: &mut Counts,
+    what: Admit,
+    k: SosKey,
+    entry: Shadow,
+) -> bool {
+    match what {
+        Admit::Insert => {}
+        Admit::Evict(v) => {
+            model.remove(&v);
+            counts.evicted += 1;
+        }
+        Admit::Refuse { quota } => {
+            counts.rejected += 1;
+            counts.quota_rejected += u64::from(quota);
+            return false;
+        }
+    }
+    model.insert(k, entry);
+    true
+}
+
 /// Runs one input; panics on a violated invariant.
 pub fn run_store(input: &StoreInput) {
     let capacity = usize::from(input.capacity % 64) + 1;
@@ -118,7 +223,9 @@ pub fn run_store(input: &StoreInput) {
     // Lifetime long enough that expiry happens only through Advance.
     let ttl_ms = 3_600_000;
     let mut store = SosStore::new(capacity, ttl_ms, quota_percent);
+    let quota = store.link_quota();
     let mut model: BTreeMap<SosKey, Shadow> = BTreeMap::new();
+    let mut counts = Counts::default();
     let mut now = 0u64;
     for op in input.ops.iter().take(MAX_STORE_OPS) {
         let t = Instant::from_millis(now);
@@ -133,55 +240,46 @@ pub fn run_store(input: &StoreInput) {
                 let k = sos_key(key);
                 let slot = slot.map(slot_of);
                 let (seq, ts, ttl) = (u16::from(seq), 1_000 + u32::from(ts), ttl % 4);
+                expire(&mut model, &mut counts, now, ttl_ms);
                 let r = store.offer(t, k, beacon(&k, seq, ts, ttl), slot);
                 if let Some(m) = model.get_mut(&k) {
                     m.note(slot);
-                }
-                match r {
-                    Offer::New => {
-                        assert!(!model.contains_key(&k), "New for a stored incident");
-                        let mut m = Shadow {
-                            source: slot,
-                            links: 0,
-                            link_count: 0,
-                            active: Some((seq, ts, ttl)),
-                        };
-                        m.note(slot);
-                        model.insert(k, m);
-                    }
-                    Offer::Updated => {
-                        let m = model.get_mut(&k).expect("Updated for an unknown incident");
-                        let old = m.active.expect("Updated a cancelled incident");
-                        assert!(seq > old.0, "Updated without a higher sos_seq");
-                        m.active = Some((seq, ts, ttl));
-                    }
-                    Offer::Superseded => {
-                        let m = model.get(&k).expect("Superseded for an unknown incident");
-                        assert!(m.active.is_some_and(|a| a.0 >= seq));
-                    }
-                    Offer::Cancelled => {
-                        assert!(model.get(&k).is_some_and(|m| m.active.is_none()));
-                    }
-                    Offer::Rejected => {
-                        assert!(!model.contains_key(&k), "Rejected a stored incident");
-                    }
+                    let want = match m.active {
+                        None => Offer::Cancelled,
+                        Some(old) if seq > old.0 => {
+                            m.active = Some((seq, ts, ttl));
+                            m.stored_at = now;
+                            Offer::Updated
+                        }
+                        Some(_) => Offer::Superseded,
+                    };
+                    assert_eq!(r, want, "offer of a stored incident");
+                } else {
+                    let what = admit(&model, slot, capacity, quota);
+                    let want = if matches!(what, Admit::Refuse { .. }) {
+                        Offer::Rejected
+                    } else {
+                        Offer::New
+                    };
+                    let entry = Shadow::new(slot, now, Some((seq, ts, ttl)));
+                    apply_admit(&mut model, &mut counts, what, k, entry);
+                    assert_eq!(r, want, "offer of a new incident");
                 }
             }
             StoreOp::Cancel { key, slot } => {
                 let k = sos_key(key);
                 let slot = slot.map(slot_of);
-                store.cancel(t, k, slot);
+                expire(&mut model, &mut counts, now, ttl_ms);
+                let was_active = store.cancel(t, k, slot);
                 if let Some(m) = model.get_mut(&k) {
+                    assert_eq!(was_active, m.active.is_some(), "cancel return value");
                     m.active = None;
-                } else if store.is_cancelled(&k) {
-                    let mut m = Shadow {
-                        source: slot,
-                        links: 0,
-                        link_count: 0,
-                        active: None,
-                    };
-                    m.note(slot);
-                    model.insert(k, m);
+                    m.stored_at = now;
+                } else {
+                    assert!(!was_active, "cancel of an unknown incident");
+                    let what = admit(&model, slot, capacity, quota);
+                    let entry = Shadow::new(slot, now, None);
+                    apply_admit(&mut model, &mut counts, what, k, entry);
                 }
             }
             StoreOp::Note { key, slot } => {
@@ -206,6 +304,7 @@ pub fn run_store(input: &StoreInput) {
             StoreOp::Advance { s } => {
                 now += u64::from(s) * 1_000;
                 store.expire(Instant::from_millis(now));
+                expire(&mut model, &mut counts, now, ttl_ms);
             }
             StoreOp::Forward {
                 now: now_off,
@@ -226,18 +325,30 @@ pub fn run_store(input: &StoreInput) {
                 assert_eq!(got, want, "forwardable order");
             }
         }
-        // Entries removed by eviction or expiry leave the model.
-        model.retain(|k, _| store.has_active(k) || store.is_cancelled(k));
+        // Key set and state must match exactly.
+        assert_eq!(store.len(), model.len(), "entry count differs from model");
         for (k, m) in &model {
             assert_eq!(store.has_active(k), m.active.is_some(), "state of {k:?}");
+            assert_eq!(store.is_cancelled(k), m.active.is_none(), "state of {k:?}");
         }
-        assert_eq!(
-            store.len(),
-            model.len(),
-            "store holds an entry the model lacks"
-        );
+        let active: Vec<SosKey> = store
+            .active(0, u32::MAX)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let want: Vec<SosKey> = model
+            .iter()
+            .filter(|(_, m)| m.active.is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(active, want, "active key set");
+        let st = store.stats();
+        assert_eq!(st.rejected, counts.rejected, "rejected counter");
+        assert_eq!(st.quota_rejected, counts.quota_rejected, "quota_rejected");
+        assert_eq!(st.evicted, counts.evicted, "evicted counter");
+        assert_eq!(st.expired, counts.expired, "expired counter");
         assert!(store.len() <= capacity, "over capacity");
-        let quota = store.link_quota();
+        assert_eq!(store.link_quota(), quota);
         for (slot, n) in store.occupancy_by_slot().iter().enumerate() {
             assert!(*n <= quota, "slot {slot} holds {n} > share {quota}");
         }

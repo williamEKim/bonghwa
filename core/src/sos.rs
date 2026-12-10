@@ -101,8 +101,9 @@ pub enum Offer {
     Superseded,
     /// Not stored: the incident was cancelled.
     Cancelled,
-    /// Not stored: the store is full and the source link already holds at
-    /// least as many entries as the heaviest link.
+    /// Not stored: the source link is at its share, or the store is full and
+    /// the source link already holds at least as many entries as the
+    /// heaviest link.
     Rejected,
 }
 
@@ -113,10 +114,11 @@ pub struct SosStoreStats {
     pub expired: u64,
     /// Entries of the heaviest link evicted because the store was full.
     pub evicted: u64,
-    /// Entries evicted because their source link was at its share and sent
-    /// a new incident (each one an incident this node stops forwarding).
-    pub quota_evicted: u64,
-    /// Offers refused because the store was full.
+    /// Offers refused because their source link was at its share (a subset
+    /// of `rejected`).
+    pub quota_rejected: u64,
+    /// Offers refused because the source link was at its share or the store
+    /// was full.
     pub rejected: u64,
 }
 
@@ -165,38 +167,24 @@ impl SosStore {
     /// Makes room for a new entry from `slot`. Returns false if the entry
     /// must be rejected.
     ///
-    /// Policy: a link may hold at most its quota. A link at its quota gives
-    /// up one of its own entries for the new incident: the one least
-    /// recently stored or refreshed by a newer beacon
-    /// (`docs/THREAT_MODEL.md`, store-and-forward crowding). The number of
-    /// links that delivered an entry is not used: it is not evidence that
-    /// an incident is real, and inside a share fed by a relaying neighbor
-    /// it would keep an attacker's spam, confirmed over a second link of
-    /// its own, ahead of a genuine beacon that came one way. A new incident
-    /// is never refused for quota, so spam that shares the genuine beacon's
-    /// arrival link cannot lock it out; it can still push it out. When the
-    /// store is full, the oldest entry of the largest group is evicted, but
-    /// only if the new entry's group is smaller than that group. A flooding
-    /// link therefore only displaces its own entries or those of other
-    /// heavy contributors.
+    /// Policy: a link may hold at most its quota. A link at its share has
+    /// new incidents refused; incidents it already delivered are still
+    /// updated by newer beacons (that path does not come through here). The
+    /// number of links that delivered an entry is not used: it is not
+    /// evidence that an incident is real. When the store is full, the oldest
+    /// entry of the largest group is evicted, but only if the new entry's
+    /// group is smaller than that group. A flooding link therefore only
+    /// displaces its own entries or those of other heavy contributors.
+    ///
+    /// Eviction inside a share was tried (d8b1d0a) and reverted: spam
+    /// arriving after a genuine incident on the same link pushed it out
+    /// within seconds (docs/SIMULATOR.md).
     fn make_room(&mut self, slot: Option<u8>) -> bool {
         let counts = self.group_counts();
         let mine = counts.get(group(slot)).copied().unwrap_or(0);
         if slot.is_some() && mine >= self.quota() {
-            let victim = self
-                .map
-                .iter()
-                .filter(|(_, s)| s.source_slot == slot)
-                .min_by_key(|(k, s)| (s.stored_at, **k))
-                .map(|(k, _)| *k);
-            return match victim {
-                Some(k) => {
-                    self.map.remove(&k);
-                    self.stats.quota_evicted += 1;
-                    true
-                }
-                None => false,
-            };
+            self.stats.quota_rejected += 1;
+            return false;
         }
         if self.map.len() < self.capacity {
             return true;
@@ -537,16 +525,20 @@ mod tests {
         let mut s = SosStore::new(4, 1_000_000, 50);
         assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), Some(0)), Offer::New);
         assert_eq!(s.offer(t(1), key(2), beacon(0, 1, 1), Some(0)), Offer::New);
-        // Slot 0 at its quota: its oldest entry (key 1) makes room.
-        assert_eq!(s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert_eq!(s.peek(&key(1), 0), Peek::Accept);
-        assert_eq!(s.stats().quota_evicted, 1);
+        // Slot 0 at its share: a new incident is refused, nothing is evicted.
+        assert_eq!(
+            s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        assert!(s.has_active(&key(1)) && s.has_active(&key(2)));
+        assert_eq!(s.stats().quota_rejected, 1);
+        assert_eq!(s.stats().rejected, 1);
         assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(1)), Offer::New);
         assert_eq!(s.offer(t(4), key(5), beacon(0, 1, 1), Some(1)), Offer::New);
         // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest
-        // of slot 0 (key 2).
+        // of slot 0 (key 1).
         assert_eq!(s.offer(t(5), key(6), beacon(0, 1, 1), Some(2)), Offer::New);
-        assert_eq!(s.peek(&key(2), 0), Peek::Accept);
+        assert_eq!(s.peek(&key(1), 0), Peek::Accept);
         assert_eq!(s.stats().evicted, 1);
         // Detached entries fill the store; a link no lighter than the
         // heaviest group is refused.
@@ -560,34 +552,68 @@ mod tests {
             Offer::Rejected
         );
         assert_eq!(s.stats().rejected, 1);
+        assert_eq!(s.stats().quota_rejected, 0);
     }
 
     #[test]
-    fn quota_eviction_takes_the_oldest_and_ignores_confirmation() {
-        // capacity 8, quota 25 % = 2 per link
-        let mut s = SosStore::new(8, 1_000_000, 25);
-        s.offer(t(0), key(1), beacon(0, 1, 1), Some(0));
-        s.offer(t(1), key(2), beacon(0, 1, 1), Some(0));
-        // Key 1 was also heard on link 5 (an attacker can arrange that):
-        // it is still the oldest, so it goes.
-        s.note_link(&key(1), 5);
-        assert_eq!(s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert!(!s.has_active(&key(1)));
-        assert!(s.has_active(&key(2)) && s.has_active(&key(3)));
-        // A newer beacon refreshes an entry: key 2 is refreshed at t(3), so
-        // key 3 is now the oldest.
+    fn full_share_refuses_new_incidents_and_keeps_existing() {
+        // capacity 64, quota 25 % = 16 per link
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        for n in 0..16u8 {
+            assert_eq!(
+                s.offer(t(u64::from(n)), key(n), beacon(0, 1, n), Some(0)),
+                Offer::New
+            );
+        }
         assert_eq!(
-            s.offer(t(3), key(2), beacon(1, 2, 1), Some(0)),
+            s.offer(t(20), key(100), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        for n in 0..16u8 {
+            assert!(s.has_active(&key(n)));
+        }
+        assert!(!s.has_active(&key(100)));
+        // Another link still has its own share.
+        assert_eq!(
+            s.offer(t(21), key(101), beacon(0, 1, 1), Some(1)),
+            Offer::New
+        );
+        assert_eq!(s.stats().rejected, 1);
+        assert_eq!(s.stats().quota_rejected, 1);
+        // Confirmation over another link does not change the refusal.
+        s.note_link(&key(0), 5);
+        assert_eq!(
+            s.offer(t(22), key(102), beacon(0, 1, 1), Some(0)),
+            Offer::Rejected
+        );
+        assert_eq!(s.stats().rejected, 2);
+        assert_eq!(s.stats().quota_rejected, 2);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+    }
+
+    #[test]
+    fn full_share_still_updates_a_stored_incident() {
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        for n in 0..16u8 {
+            s.offer(t(u64::from(n)), key(n), beacon(0, 1, n), Some(0));
+        }
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        assert_eq!(
+            s.offer(t(30), key(3), beacon(1, 2, 3), Some(0)),
             Offer::Updated
         );
-        assert_eq!(s.offer(t(4), key(4), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert!(s.has_active(&key(2)) && !s.has_active(&key(3)));
-        // Other links' entries are never taken for this link's quota.
-        s.offer(t(5), key(9), beacon(0, 1, 1), Some(1));
-        assert_eq!(s.offer(t(6), key(5), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert!(s.has_active(&key(9)));
-        assert_eq!(s.occupancy_by_slot()[0], 2);
-        assert_eq!(s.stats().quota_evicted, 3);
+        assert_eq!(s.peek(&key(3), 1), Peek::Superseded);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        // The same incident arriving on another link updates it too and
+        // does not move it into that link's share.
+        assert_eq!(
+            s.offer(t(31), key(4), beacon(1, 2, 4), Some(3)),
+            Offer::Updated
+        );
+        assert_eq!(s.peek(&key(4), 1), Peek::Superseded);
+        assert_eq!(s.occupancy_by_slot()[3], 0);
+        assert_eq!(s.occupancy_by_slot()[0], 16);
+        assert_eq!(s.stats().rejected, 0);
     }
 
     #[test]
