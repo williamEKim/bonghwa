@@ -203,7 +203,7 @@ Full tables in `spec/WIRE_FORMAT.md`. Summary:
 Changes from the draft, by decision:
 - **Q3:** `KEY_INCLUDED` is mandatory for `SOS`, `SOS_CANCEL`, and `ACK` with kind `RESPONDER`; optional otherwise. When the key is present, the decoder checks `sender_key_id == SHA-256(public_key)[0..8]`. This is a structural check, not signature verification.
 - **Q4:** `SOS` payload gains `incident_id` (8 bytes): the `message_id` of the first beacon of the incident. `SOS_CANCEL` references `incident_id` instead of `sos_seq`. `ACK.ref_message_id` holds the `incident_id` when acknowledging an SOS.
-- **Q9:** STATUS text rejects all `Cc` characters (C0, DEL, C1), U+2028, U+2029, and bidi controls U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069.
+- **Q9:** STATUS text rejects all `Cc` characters (C0, DEL, C1), U+2028, U+2029, and every format character (general category `Cf` as of Unicode 16.0, plus the whole tag block U+E0000 to U+E007F), except U+200D ZERO WIDTH JOINER, which emoji sequences need. The ranges are hard-coded (`FORMAT_CHAR_RANGES`, `is_forbidden_char` in `core/src/wire/payload.rs`) so the result does not depend on a library's Unicode version. This includes the bidi controls U+061C, U+200E, U+200F, U+202A to U+202E, and U+2066 to U+2069.
 - Lenient enum fields keep their raw byte so that decoding and re-encoding are byte-identical (relays must not change signed bytes).
 - The decoder does not clamp `ttl`. Clamping is a relay decision (5.1); the codec stays canonical.
 
