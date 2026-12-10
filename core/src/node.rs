@@ -276,6 +276,60 @@ pub struct NodeStats {
     pub hello_rekey_limited: u64,
 }
 
+/// Counts of one clock anomaly, per message type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerType {
+    /// SOS.
+    pub sos: u64,
+    /// SOS_CANCEL.
+    pub sos_cancel: u64,
+    /// ACK (HEARD and RESPONDER).
+    pub ack: u64,
+    /// STATUS.
+    pub status: u64,
+    /// HELLO.
+    pub hello: u64,
+}
+
+impl PerType {
+    fn bump(&mut self, t: MessageType) {
+        let c = match t {
+            MessageType::Sos => &mut self.sos,
+            MessageType::SosCancel => &mut self.sos_cancel,
+            MessageType::Ack => &mut self.ack,
+            MessageType::Status => &mut self.status,
+            MessageType::Hello => &mut self.hello,
+        };
+        bump(c);
+    }
+
+    /// Sum over all types.
+    pub fn total(&self) -> u64 {
+        self.sos
+            .saturating_add(self.sos_cancel)
+            .saturating_add(self.ack)
+            .saturating_add(self.status)
+            .saturating_add(self.hello)
+    }
+}
+
+/// Frames with a valid signature whose timestamp fell outside the
+/// freshness window (`freshness_past_s` before to `freshness_future_s`
+/// after the local wall clock). Many of them, from several senders, suggest
+/// that this device's clock is wrong (`docs/INTEGRATION.md`, Clock). They
+/// are counted only; relay behavior does not depend on them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClockStats {
+    /// Older than the window. Includes SOS and SOS_CANCEL shown or applied
+    /// as late (`AppEvent::SosReceived { late: true }`).
+    pub too_old: PerType,
+    /// Newer than the window (sender clock ahead, or ours behind).
+    pub too_new: PerType,
+    /// Inside the window but ahead of the local clock by more than
+    /// `clock_suspect_future_s` (delivered with `clock_suspect`).
+    pub ahead_suspect: PerType,
+}
+
 /// Current sizes of bounded structures (for tests and fuzzing).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sizes {
@@ -413,6 +467,7 @@ pub struct Node<R, V, S> {
     actions: VecDeque<Action>,
     events: EventQueue,
     stats: NodeStats,
+    clock: ClockStats,
 }
 
 impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
@@ -450,6 +505,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             actions: VecDeque::new(),
             events: EventQueue::new(config.max_pending_events),
             stats: NodeStats::default(),
+            clock: ClockStats::default(),
             config,
             rng,
             verifier,
@@ -483,6 +539,13 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             events_dropped: self.events.dropped().total(),
             ..self.stats
         }
+    }
+
+    /// Verified frames outside the freshness window, per type. The app may
+    /// use it to suggest checking the device's time settings
+    /// (`docs/INTEGRATION.md`, Clock).
+    pub fn clock_stats(&self) -> ClockStats {
+        self.clock
     }
 
     /// Events dropped because the application did not poll, per class.
@@ -893,13 +956,15 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             return;
         }
 
-        let (clock_suspect, late) = match freshness(
+        let fresh = freshness(
             frame.timestamp,
             now.unix.0,
             self.config.freshness_past_s,
             self.config.freshness_future_s,
             self.config.clock_suspect_future_s,
-        ) {
+        );
+        self.note_clock(fresh, frame.msg_type());
+        let (clock_suspect, late) = match fresh {
             Freshness::Fresh { clock_suspect } => (clock_suspect, false),
             Freshness::TooOld if self.within_display_window(&frame, now) => (false, true),
             Freshness::TooOld | Freshness::TooNew => {
@@ -1033,6 +1098,20 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             .any(|p| p.slot != slot && seen & slot_bit(p.slot) != 0 && p.hello_key == Some(key))
     }
 
+    /// Counts a verified frame's timestamp check (`ClockStats`).
+    fn note_clock(&mut self, f: Freshness, t: MessageType) {
+        match f {
+            Freshness::TooOld => self.clock.too_old.bump(t),
+            Freshness::TooNew => self.clock.too_new.bump(t),
+            Freshness::Fresh {
+                clock_suspect: true,
+            } => self.clock.ahead_suspect.bump(t),
+            Freshness::Fresh {
+                clock_suspect: false,
+            } => {}
+        }
+    }
+
     fn origin_rate(&self, payload: &Payload) -> Rate {
         match payload {
             Payload::Sos(_) => self.config.origin_sos,
@@ -1163,16 +1242,15 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         // only bound on replaying them onto another link. Within the window
         // a replayed HELLO is still accepted (Noise in Phase 2
         // binds HELLO to the link).
-        if !matches!(
-            freshness(
-                frame.timestamp,
-                now.unix.0,
-                self.config.freshness_past_s,
-                self.config.freshness_future_s,
-                self.config.clock_suspect_future_s,
-            ),
-            Freshness::Fresh { .. }
-        ) {
+        let fresh = freshness(
+            frame.timestamp,
+            now.unix.0,
+            self.config.freshness_past_s,
+            self.config.freshness_future_s,
+            self.config.clock_suspect_future_s,
+        );
+        self.note_clock(fresh, frame.msg_type());
+        if !matches!(fresh, Freshness::Fresh { .. }) {
             bump(&mut self.stats.stale);
             return;
         }

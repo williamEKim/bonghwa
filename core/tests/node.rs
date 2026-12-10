@@ -1306,3 +1306,46 @@ fn frames_the_peer_already_sent_are_not_sent_back() {
     assert_eq!(written(&mut node, 1_202, 3).len(), 1);
     assert_eq!(node.stats().tx_skipped, 1);
 }
+
+#[test]
+fn verified_frames_outside_the_window_are_counted_per_type() {
+    let mut node = node_with_links(1);
+    let s = InsecureTestSigner::new(&mut SplitMix64::new(80));
+    let now_s = UNIX_BASE + 1;
+    let status = |code| {
+        Payload::Status(bonghwa_core::wire::Status {
+            code,
+            location: None,
+            text: None,
+        })
+    };
+    let frames = [
+        signed(&s, now_s - 30 * 60, 1, sos_payload(1, 0)), // late SOS (shown)
+        signed(&s, now_s - 25 * 60, 2, status(StatusCode::SAFE)), // old
+        signed(&s, now_s + 10 * 60, 3, sos_payload(3, 0)), // future
+        signed(&s, now_s + 2 * 60, 4, sos_payload(4, 0)),  // ahead, inside
+    ];
+    // A HELLO stamped 21 minutes ago.
+    let mut hello = Frame::decode(&hello_frame(&s, now_at(1_000))).unwrap();
+    hello.timestamp = now_s - 21 * 60;
+    hello.signature = Vec::new();
+    let stale_hello = s.sign_frame(&hello).unwrap();
+    for (fid, f) in frames.iter().chain([&stale_hello]).enumerate() {
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(f, fid as u8));
+    }
+    // A stale frame with a bad signature is not counted.
+    let mut bad = signed(&s, now_s - 25 * 60, 6, status(StatusCode::SAFE));
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&bad, 9));
+
+    let c = node.clock_stats();
+    assert_eq!(c.too_old.sos, 1);
+    assert_eq!(c.too_old.status, 1);
+    assert_eq!(c.too_old.hello, 1);
+    assert_eq!(c.too_new.sos, 1);
+    assert_eq!(c.ahead_suspect.sos, 1);
+    assert_eq!(c.too_old.total() + c.too_new.total(), 4);
+    // Relay behavior is unchanged: the late SOS is shown, not relayed.
+    assert_eq!(node.stats().late_shown, 1);
+}
