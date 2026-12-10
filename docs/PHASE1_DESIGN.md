@@ -301,9 +301,9 @@ Defaults: `DEDUP_TTL = 30 min`, `W_past = 20 min`, `W_future = 5 min` (sum 25 mi
 
 Why this split: `W_past` must cover multi-hop delay plus store-and-forward delay plus clock skew; `W_future` covers only skew. A sender whose clock is more than 5 min fast relative to a receiver will be dropped by that receiver; this is accepted as R14.
 
-Consequence for store-and-forward: a stored beacon is forwarded only while its timestamp is within `W_past` by the local wall clock. The sender re-originates every 120 s, so this only loses the case where the sender has gone silent (for example, the battery died) for more than 20 minutes.
+Consequence for store-and-forward: a stored beacon is relayed (normal, decremented TTL) only while its timestamp is within `W_past` by the local wall clock. From `W_past` up to the display window (60 min) it is handed only to a directly connected new neighbor, with TTL 0 (5.5), and it is never relayed. The store keeps it for `min(sos_store_ttl_ms, display window)`, 60 min by default. The sender re-originates every 120 s (`beacon_interval_ms`), so this only matters when the sender has gone silent (for example, the battery died) for more than 20 minutes.
 
-**Q16 (not adopted, for decision): extended SOS replay filter.** To keep forwarding the last beacon of a silent victim for up to 6 h, a separate filter would be needed: a table `(sender_key_id, incident_id) -> highest sos_seq seen and cancelled flag`, retained 6 h, 1024 entries (about 40 KB), with per-link admission quota. A replayed beacon with `sos_seq <=` the recorded value is rejected regardless of dedup. Its limit: a node that never saw the incident accepts an old replayed beacon, which is the intended store-and-forward behavior but also lets an attacker re-inject a cancelled SOS to nodes that never saw the cancel. Recommend deciding after the S11 and S19 simulator results.
+**Q16 (decided: option C, display only).** A verified SOS older than `W_past` and within the display window (`sos_display_window_s`, 60 min by default; the app may lower it, at most `MAX_SOS_RETENTION_MS`) is shown with `late: true` and is never stored, relayed, or answered with HEARD. A late `SOS_CANCEL` is applied and reported, not relayed. See `docs/SIMULATOR.md` section 6 and S22/S23. History: this was earlier listed as not adopted, proposing an extended replay filter (option A: per-incident highest-seq table, 6 h); it was not chosen because a recording could spread in another place (S22).
 
 ### 5.4 Admission quotas per source link
 
@@ -317,14 +317,14 @@ With several attacker devices, each on its own link, the quota multiplies. The s
 ### 5.5 SOS store (store-and-forward)
 
 - Holds the latest verified beacon per `(sender_key_id, incident_id)`, up to 64 incidents *(tunable)*, with per-link quota (5.4). Higher `sos_seq` supersedes; equal `sos_seq` with a different digest is ignored.
-- On a new link (after HELLO), the node sends stored beacons that are within `W_past` and have `ttl > 0`, at most 16 per new link.
+- On a new link (after HELLO), the node sends stored beacons, at most 16 per new link (`sos_forward_per_link`). Beacons less than `W_past` old are sent with their normal (decremented) TTL; beacons from `W_past` up to the display window (60 min) are sent only to the directly connected new neighbor with TTL 0, which shows them as late and neither stores nor relays them. Order: arrival links take turns; within a link, incidents delivered over 2 or more links go first, then the newest.
 - A verified `SOS_CANCEL` removes the incident and is stored for the store lifetime (60 min), so older beacons arriving later are rejected, late ones included.
 - **`unauthenticated` build (Q8):** `SOS_CANCEL` produces an `AppEvent::SosCancelClaimed` but the beacon stays in the store and is still relayed.
 - Location data in the store is kept in memory only, at most 60 min since the Q16 decision (option C, `docs/SIMULATOR.md` section 6). Core never persists it.
 
 ### 5.6 Outbound queues and global budget
 
-- One priority queue per link, 3 classes. Frames stored once (`Rc<[u8]>`).
+- One priority queue per link, 3 classes. Frames stored once (`Arc<[u8]>`).
 - Per-link cap 64 frames, global cap 512 *(tunable)*. When full, drop the oldest lowest-priority frame. Critical frames are never dropped to make room for normal ones.
 - **Global relay budget: at most 20 relayed frames/s per node** *(tunable)*, own SOS exempt. This, not signatures, is the main defense against flooding.
 
