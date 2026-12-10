@@ -20,6 +20,7 @@ fn reassemble(r: &mut Reassembler, now: Instant, pdus: &[Vec<u8>]) -> Option<Vec
                 assert_eq!(i + 1, pdus.len());
                 out = Some(f);
             }
+            Push::Skipped => panic!("unexpected skip"),
         }
     }
     out

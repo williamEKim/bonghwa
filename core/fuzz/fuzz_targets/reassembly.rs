@@ -48,6 +48,7 @@ fuzz_target!(|input: Input| {
         match r.push(Instant::from_millis(now), pdu) {
             Ok(Push::Complete(f)) => out = Some(f),
             Ok(Push::Incomplete) => {}
+            Ok(Push::Skipped) => panic!("skip without a budget drop"),
             Err(e) => panic!("valid fragment rejected: {e}"),
         }
     }

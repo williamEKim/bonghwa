@@ -46,6 +46,9 @@ pub enum LinkRejected {
 pub struct PeerStats {
     /// PDUs dropped by the byte budget.
     pub bytes_limited: u64,
+    /// Fragments discarded because an earlier fragment of the same frame was
+    /// dropped by this node's byte budget (not counted as malformed).
+    pub budget_dropped_fragments: u64,
     /// Frames dropped by the frame budget.
     pub frames_limited: u64,
     /// Malformed PDUs and frames.

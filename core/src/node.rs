@@ -220,6 +220,9 @@ pub struct NodeStats {
     pub malformed: u64,
     /// Dropped by per-link byte or frame budgets or HELLO spacing.
     pub rate_limited: u64,
+    /// Fragments discarded because an earlier fragment of the same frame was
+    /// dropped by this node's byte budget (not counted as malformed).
+    pub budget_dropped_fragments: u64,
     /// Byte-identical duplicates (signed region).
     pub duplicates: u64,
     /// Different frames reusing a seen `(sender_key_id, message_id)`.
@@ -859,11 +862,16 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         if !peer.bytes.try_take(now.mono, cost) {
             bump(&mut peer.stats.bytes_limited);
             bump(&mut self.stats.rate_limited);
+            peer.reassembler.drop_for_budget(now.mono, pdu);
             return;
         }
         match peer.reassembler.push(now.mono, pdu) {
             Err(_) => self.note_malformed(now, link),
             Ok(Push::Incomplete) => {}
+            Ok(Push::Skipped) => {
+                bump(&mut peer.stats.budget_dropped_fragments);
+                bump(&mut self.stats.budget_dropped_fragments);
+            }
             Ok(Push::Complete(bytes)) => self.handle_frame(now, link, &bytes),
         }
     }

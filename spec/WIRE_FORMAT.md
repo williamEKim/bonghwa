@@ -61,6 +61,7 @@ PDUs shorter than 5 bytes are dropped.
 - A buffer whose total length would exceed `MAX_FRAME_LEN` is discarded.
 - A PDU longer than the link's `max_write_len` is dropped and discards the buffer.
 - On the last fragment the buffer is handed to the frame decoder, which must consume it exactly.
+- Fragments that follow a PDU dropped for the byte budget are skipped, not errors; see "Per-link receive budget".
 
 Receivers do not require non-final PDUs to be full. Senders always send them full.
 
@@ -283,7 +284,7 @@ Every link has three token buckets on the receiving side. A bucket holds at most
 
 The frame budgets are charged from the raw `type` byte, before the frame is decoded or verified. A frame that later fails to decode has already used its token.
 
-When a charge fails, the receiver drops the PDU (bytes budget) or the whole frame (frame budgets), does not cache or relay it, and counts it in `NodeStats::rate_limited` (and in the per-link counters `bytes_limited` and `frames_limited`). A dropped PDU of a fragmented frame leaves the frame incomplete: the next fragment of that frame is out of sequence, so it discards the buffer (see Reassembly) and the reference implementation counts it as malformed input; if no further fragment arrives, the buffer is discarded at `REASSEMBLY_TIMEOUT`. Nothing is sent back to the sender.
+When a charge fails, the receiver drops the PDU (bytes budget) or the whole frame (frame budgets), does not cache or relay it, and counts it in `NodeStats::rate_limited` (and in the per-link counters `bytes_limited` and `frames_limited`). When a PDU of a fragmented frame is dropped for the byte budget, the receiver discards the frame in progress. Later in-sequence fragments of that frame (same `frag_id` and `frag_count`, next `frag_index`) are discarded silently and are not malformed input (the reference implementation counts them in `budget_dropped_fragments`). Any other PDU is handled by the normal reassembly rules. The skip ends after the last fragment of the frame, on a PDU with `frag_index == 0`, on any non-matching PDU, or at `REASSEMBLY_TIMEOUT`. Nothing is sent back to the sender.
 
 Rules:
 

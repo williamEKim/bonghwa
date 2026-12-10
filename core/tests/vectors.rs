@@ -1126,6 +1126,7 @@ fn committed_fragmentation_vectors_reassemble() {
             match r.push(Instant::from_millis(0), pdu).unwrap() {
                 Push::Incomplete => assert!(i + 1 < pdus.len(), "{name}"),
                 Push::Complete(f) => out = Some(f),
+                Push::Skipped => panic!("{name}: unexpected skip"),
             }
         }
         assert_eq!(out.as_deref(), Some(frame.as_slice()), "{name}");

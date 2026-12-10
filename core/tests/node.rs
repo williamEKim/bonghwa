@@ -1397,3 +1397,93 @@ fn relay_scheduler_caps_one_ingress_links_waiting_relays() {
     }
     assert_eq!(sent_sos, 16);
 }
+
+/// The largest STATUS: 120-char text, no public key, fresh signing key.
+fn largest_status_frame(rng: &mut SplitMix64, now: Now) -> Vec<u8> {
+    use bonghwa_core::rng::RandomSource;
+    let signer = InsecureTestSigner::new(rng);
+    let mut id = [0u8; 8];
+    rng.fill(&mut id);
+    id[0] |= 1;
+    let frame = Frame {
+        ignorable_flags: 0,
+        ttl: 3,
+        message_id: MessageId(id),
+        sender_key_id: KeyId([0; 8]),
+        timestamp: now.unix.0,
+        public_key: None,
+        payload: Payload::Status(bonghwa_core::wire::Status {
+            code: StatusCode::HAZARD,
+            location: None,
+            text: Some(Text::new(&"x".repeat(120)).unwrap()),
+        }),
+        signature: Vec::new(),
+    };
+    signer.sign_frame(&frame).unwrap()
+}
+
+#[test]
+fn budget_dropped_fragments_are_not_malformed() {
+    let mut node = make(40)(0, now_at(0));
+    let mut rng = SplitMix64::new(41);
+    node.link_up(now_at(0), LinkId(1), 20, LinkRole::Peripheral)
+        .unwrap();
+    let mut t = 1_000;
+    let mut fid = 0u8;
+    // One PDU every 2 ms is about 10 kB/s, above the 4096 B/s byte budget.
+    for _ in 0..200 {
+        fid = fid.wrapping_add(1);
+        let f = largest_status_frame(&mut rng, now_at(t));
+        for pdu in bonghwa_core::frag::fragment(&f, fid, 20).unwrap() {
+            node.handle_pdu(now_at(t), LinkId(1), &pdu);
+            t += 2;
+        }
+    }
+    let stats = node.stats();
+    let peer = node.peer_stats(LinkId(1)).unwrap();
+    assert_eq!(stats.malformed, 0, "{stats:?}");
+    assert_eq!(peer.malformed, 0, "{peer:?}");
+    assert!(disconnects(&mut node).is_empty());
+    assert!(stats.budget_dropped_fragments > 0, "{stats:?}");
+    assert!(peer.bytes_limited > 0, "{peer:?}");
+    assert!(stats.frames_received > 0, "{stats:?}");
+}
+
+#[test]
+fn paced_relay_over_small_mtu_stays_within_byte_budget() {
+    let mut net = Net::new(2, make(3));
+    let now = now_at(0);
+    net.nodes[0]
+        .link_up(now, LinkId(1), 20, LinkRole::Central)
+        .unwrap();
+    net.nodes[1]
+        .link_up(now, LinkId(0), 20, LinkRole::Peripheral)
+        .unwrap();
+    net.links[0].push(1);
+    net.links[1].push(0);
+    // Two sources feed node 0 over links that are not part of the net.
+    for l in [9, 10] {
+        net.nodes[0]
+            .link_up(now, LinkId(l), WRITE_LEN, LinkRole::Peripheral)
+            .unwrap();
+    }
+    let mut rng = SplitMix64::new(77);
+    let mut fid = 0u8;
+    let mut t = 1_000;
+    while t <= 61_000 {
+        for l in [9, 10] {
+            fid = fid.wrapping_add(1);
+            let f = largest_status_frame(&mut rng, now_at(t));
+            for pdu in bonghwa_core::frag::fragment(&f, fid, usize::from(WRITE_LEN)).unwrap() {
+                net.nodes[0].handle_pdu(now_at(t), LinkId(l), &pdu);
+            }
+        }
+        net.run_until(t);
+        t += 125;
+    }
+    let stats = net.nodes[1].stats();
+    assert_eq!(stats.rate_limited, 0, "{stats:?}");
+    assert_eq!(stats.malformed, 0, "{stats:?}");
+    assert!(net.disconnects[1].is_empty());
+    assert!(stats.frames_received > 400, "{stats:?}");
+}
