@@ -49,8 +49,12 @@ pub struct Entry {
     pub relays: u8,
     /// A TTL-upgrade relay was scheduled.
     pub upgraded: bool,
-    /// Duplicates received after insertion.
-    pub dup_count: u16,
+    /// Distinct sources that sent a byte-identical copy after insertion,
+    /// for counter-based relay suppression. A source is a link; links that
+    /// announce the same HELLO key (one peer connected in both GATT roles)
+    /// count once, and the source of the first copy never counts. Repeats
+    /// on one link do not count.
+    pub dup_sources: u16,
     /// Peer slots that sent us this frame.
     pub seen_links: u16,
     /// Slot the first copy came from; `None` for own frames.
@@ -382,7 +386,7 @@ mod tests {
             best_ttl: 3,
             relays: 0,
             upgraded: false,
-            dup_count: 0,
+            dup_sources: 0,
             seen_links: 0,
             source_slot: slot,
         }

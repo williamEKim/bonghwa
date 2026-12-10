@@ -1118,3 +1118,80 @@ fn evicted_entries_drop_their_pending_relays() {
     let d = node.dedup_stats();
     assert_eq!(d.quota_evicted + d.evicted_early, 6);
 }
+
+/// A node with links 1..=5 whose HELLO keys are given (`None`: no HELLO).
+/// Returns the node and the time after the HELLOs.
+fn node_with_peer_keys(keys: &[(u64, Option<&InsecureTestSigner>)]) -> (TestNode, u64) {
+    let mut node = make(60)(0, now_at(0));
+    let t = 1_000;
+    for (fid, (l, key)) in keys.iter().enumerate() {
+        node.link_up(now_at(0), LinkId(*l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+        if let Some(s) = key {
+            let h = hello_frame(s, now_at(t));
+            node.handle_pdu(now_at(t), LinkId(*l), &pdu_of(&h, fid as u8));
+        }
+    }
+    while node.poll_action().is_some() {}
+    while node.poll_event().is_some() {}
+    (node, t)
+}
+
+/// Sends one SOS frame first on `first`, then a copy on each of `copies`,
+/// fires the relay timer, and returns (relayed, suppressed).
+fn relay_after_copies(node: &mut TestNode, t: u64, first: u64, copies: &[u64]) -> (u64, u64) {
+    let origin = InsecureTestSigner::new(&mut SplitMix64::new(61));
+    let f = signed(&origin, UNIX_BASE + 1, 9, sos_payload(9, 0));
+    let mut fid = 100u8;
+    node.handle_pdu(now_at(t), LinkId(first), &pdu_of(&f, fid));
+    for l in copies {
+        fid = fid.wrapping_add(1);
+        node.handle_pdu(now_at(t + 1), LinkId(*l), &pdu_of(&f, fid));
+    }
+    node.handle_timeout(now_at(t + 1_000));
+    let s = node.stats();
+    (s.relayed, s.relay_suppressed)
+}
+
+#[test]
+fn copies_from_both_links_of_one_peer_count_once_for_suppression() {
+    let mut rng = SplitMix64::new(62);
+    let (a, b) = (
+        InsecureTestSigner::new(&mut rng),
+        InsecureTestSigner::new(&mut rng),
+    );
+    // Links 2 and 3 are one peer (both GATT roles, same HELLO key).
+    let (mut node, t) = node_with_peer_keys(&[
+        (1, None),
+        (2, Some(&a)),
+        (3, Some(&a)),
+        (4, Some(&b)),
+        (5, None),
+    ]);
+    // Three copies, but from two sources (peer a, peer b): below 3.
+    assert_eq!(relay_after_copies(&mut node, t, 1, &[2, 3, 4]), (1, 0));
+}
+
+#[test]
+fn repeats_on_one_link_never_reach_the_suppression_threshold() {
+    let (mut node, t) = node_with_peer_keys(&[(1, None), (2, None), (3, None)]);
+    // The source link repeats the frame and one other link sends it ten
+    // times: one source in all.
+    let mut copies = vec![1; 5];
+    copies.extend([2; 10]);
+    assert_eq!(relay_after_copies(&mut node, t, 1, &copies), (1, 0));
+}
+
+#[test]
+fn three_distinct_peers_suppress_the_relay() {
+    let mut rng = SplitMix64::new(63);
+    let s: Vec<InsecureTestSigner> = (0..3).map(|_| InsecureTestSigner::new(&mut rng)).collect();
+    let (mut node, t) = node_with_peer_keys(&[
+        (1, None),
+        (2, Some(&s[0])),
+        (3, Some(&s[1])),
+        (4, Some(&s[2])),
+        (5, None),
+    ]);
+    assert_eq!(relay_after_copies(&mut node, t, 1, &[2, 3, 4]), (0, 1));
+}

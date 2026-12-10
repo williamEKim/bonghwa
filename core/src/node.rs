@@ -842,7 +842,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             best_ttl: eff_ttl,
             relays: 0,
             upgraded: false,
-            dup_count: 0,
+            dup_sources: 0,
             seen_links: slot_bit(slot),
             source_slot: Some(slot),
         };
@@ -874,6 +874,10 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         bytes: &[u8],
         prio: Priority,
     ) {
+        let Some(seen) = self.dedup.get(&key).map(|e| e.seen_links) else {
+            return;
+        };
+        let new_source = self.is_new_source(seen, slot);
         let Some(e) = self.dedup.get_mut(&key) else {
             return;
         };
@@ -883,7 +887,9 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
         bump(&mut self.stats.duplicates);
         e.seen_links |= slot_bit(slot);
-        e.dup_count = e.dup_count.saturating_add(1);
+        if new_source {
+            e.dup_sources = e.dup_sources.saturating_add(1);
+        }
         if eff_ttl <= e.best_ttl {
             return;
         }
@@ -899,6 +905,29 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         e.upgraded = true;
         bump(&mut self.stats.upgrades);
         self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, true);
+    }
+
+    /// True if a copy arriving on `slot` comes from a source not yet in
+    /// `seen` (slots that already sent this frame): neither the same link
+    /// nor another link announcing the same HELLO key. The HELLO key is not
+    /// authenticated before Phase 2; a link that lies about it can only make
+    /// its own copies count less, never more.
+    fn is_new_source(&self, seen: u16, slot: u8) -> bool {
+        if seen & slot_bit(slot) != 0 {
+            return false;
+        }
+        let Some(key) = self
+            .peers
+            .iter()
+            .find(|p| p.slot == slot)
+            .and_then(|p| p.hello_key)
+        else {
+            return true;
+        };
+        !self
+            .peers
+            .iter()
+            .any(|p| p.slot != slot && seen & slot_bit(p.slot) != 0 && p.hello_key == Some(key))
     }
 
     fn origin_rate(&self, payload: &Payload) -> Rate {
@@ -1293,7 +1322,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         let Some(e) = self.dedup.get_mut(&key) else {
             return;
         };
-        if !p.upgrade && e.dup_count >= k {
+        if !p.upgrade && e.dup_sources >= k {
             bump(&mut self.stats.relay_suppressed);
             return;
         }
@@ -1434,7 +1463,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 best_ttl: own.ttl,
                 relays: MAX_RELAYS_PER_FRAME,
                 upgraded: true,
-                dup_count: 0,
+                dup_sources: 0,
                 seen_links: 0,
                 source_slot: None,
             };
