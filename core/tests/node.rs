@@ -1085,3 +1085,36 @@ fn late_cancel_is_applied_but_not_relayed() {
     );
     assert!(sos_events(&net.take_events(1)).is_empty());
 }
+
+#[test]
+fn evicted_entries_drop_their_pending_relays() {
+    // Found by the node_inputs fuzzer with a small dedup partition: relays
+    // still waiting for their jitter timer outlived their evicted dedup
+    // entries, so pending relays were bounded only by the inbound rate.
+    let config = Config {
+        dedup_critical_capacity: 4,
+        link_quota_percent: 100,
+        ..Config::default()
+    };
+    let mut rng = SplitMix64::new(6);
+    let signer = InsecureTestSigner::new(&mut rng);
+    let mut node = Node::new(config, now_at(0), rng.clone(), InsecureTestVerifier, signer).unwrap();
+    for l in 1..=2 {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    for fid in 0..10u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+        let s = node.sizes();
+        assert!(s.dedup_critical <= 4);
+        assert!(
+            s.pending_relays <= s.dedup_critical,
+            "{} pending, {} cached",
+            s.pending_relays,
+            s.dedup_critical
+        );
+    }
+    let d = node.dedup_stats();
+    assert_eq!(d.quota_evicted + d.evicted_early, 6);
+}

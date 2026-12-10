@@ -409,6 +409,17 @@ impl SosStore {
     pub fn stats(&self) -> SosStoreStats {
         self.stats
     }
+
+    /// Entries (active and cancelled) attributed to each source slot.
+    pub fn occupancy_by_slot(&self) -> [usize; MAX_SLOTS] {
+        let counts = self.group_counts();
+        core::array::from_fn(|i| counts.get(i).copied().unwrap_or(0))
+    }
+
+    /// Entries one source slot may hold.
+    pub fn link_quota(&self) -> usize {
+        self.quota()
+    }
 }
 
 #[cfg(test)]

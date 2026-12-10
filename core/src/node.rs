@@ -506,6 +506,11 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         self.dedup.occupancy_by_slot(partition)
     }
 
+    /// SOS store occupancy per peer slot.
+    pub fn sos_occupancy(&self) -> [usize; crate::dedup::MAX_SLOTS] {
+        self.sos.occupancy_by_slot()
+    }
+
     /// Sizes of bounded structures.
     pub fn sizes(&self) -> Sizes {
         Sizes {
@@ -841,7 +846,9 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             seen_links: slot_bit(slot),
             source_slot: Some(slot),
         };
-        match self.dedup.insert(now.mono, key, part, entry) {
+        let inserted = self.dedup.insert(now.mono, key, part, entry);
+        self.drop_removed_relays();
+        match inserted {
             Ok(()) => bump(&mut self.stats.accepted),
             Err(InsertError::Duplicate) => return,
         }
@@ -1251,6 +1258,16 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         self.timers.insert((due, key));
     }
 
+    /// Drops pending relays whose dedup entries were expired or evicted
+    /// (they would be skipped when they fire).
+    fn drop_removed_relays(&mut self) {
+        for key in self.dedup.take_removed() {
+            if let Some(p) = self.pending.remove(&key) {
+                self.timers.remove(&(p.due, key));
+            }
+        }
+    }
+
     fn suppress_threshold(&self, prio: Priority) -> u16 {
         match prio {
             Priority::Critical | Priority::Control => self.config.suppress_sos,
@@ -1422,6 +1439,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                 source_slot: None,
             };
             let _ = self.dedup.insert(now.mono, own.key, part, entry);
+            self.drop_removed_relays();
         }
         for link in self.peers.links() {
             self.enqueue(link, own.frame.clone(), own.priority);
@@ -1651,6 +1669,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             p.reassembler.expire(now.mono);
         }
         self.dedup.expire(now.mono);
+        self.drop_removed_relays();
         self.sos.expire(now.mono);
         self.fire_relays(now);
 

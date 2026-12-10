@@ -101,6 +101,8 @@ struct Part {
     map: BTreeMap<DedupKey, Stored>,
     order: BTreeMap<u64, DedupKey>,
     by_slot: [BTreeMap<u64, DedupKey>; MAX_SLOTS],
+    /// Keys removed since the last `take_removed`.
+    removed: Vec<DedupKey>,
 }
 
 impl Part {
@@ -111,6 +113,7 @@ impl Part {
             map: BTreeMap::new(),
             order: BTreeMap::new(),
             by_slot: core::array::from_fn(|_| BTreeMap::new()),
+            removed: Vec::new(),
         }
     }
 
@@ -126,6 +129,7 @@ impl Part {
         let Some(s) = self.map.remove(key) else {
             return false;
         };
+        self.removed.push(*key);
         self.order.remove(&s.seq);
         if let Some(m) = s
             .entry
@@ -326,6 +330,15 @@ impl DedupCache {
     pub fn forget_slot(&mut self, slot: u8) {
         self.critical.forget_slot(slot);
         self.normal.forget_slot(slot);
+    }
+
+    /// Keys removed (expired or evicted) since the last call. The node uses
+    /// it to drop pending relays of removed entries, so pending relays never
+    /// outnumber cached entries.
+    pub fn take_removed(&mut self) -> Vec<DedupKey> {
+        let mut v = core::mem::take(&mut self.critical.removed);
+        v.append(&mut self.normal.removed);
+        v
     }
 
     /// Entries in a partition.

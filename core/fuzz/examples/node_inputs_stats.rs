@@ -11,6 +11,10 @@ fn main() {
     let mut t = bonghwa_core::NodeStats::default();
     let mut inputs_with_relay = 0u64;
     let mut inputs_with_upgrade = 0u64;
+    let mut with_quota_evict = 0u64;
+    let mut with_capacity_evict = 0u64;
+    let mut with_store_evict = 0u64;
+    let mut with_store_reject = 0u64;
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .expect("read corpus")
         .filter_map(Result::ok)
@@ -33,6 +37,10 @@ fn main() {
         if n.upgrades > 0 {
             inputs_with_upgrade += 1;
         }
+        with_quota_evict += u64::from(s.dedup.quota_evicted > 0);
+        with_capacity_evict += u64::from(s.dedup.evicted_early > 0);
+        with_store_evict += u64::from(s.store.evicted > 0);
+        with_store_reject += u64::from(s.store.rejected > 0);
         t.frames_received += n.frames_received;
         t.invalid_signature += n.invalid_signature;
         t.stale += n.stale;
@@ -85,4 +93,12 @@ fn main() {
         "inputs reaching upgrade    {inputs_with_upgrade} ({:.1} %)",
         pct(inputs_with_upgrade, files)
     );
+    for (name, k) in [
+        ("dedup quota eviction", with_quota_evict),
+        ("dedup capacity eviction", with_capacity_evict),
+        ("store eviction", with_store_evict),
+        ("store reject", with_store_reject),
+    ] {
+        println!("inputs with {name:<24} {k} ({:.1} %)", pct(k, files));
+    }
 }
