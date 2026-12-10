@@ -382,13 +382,20 @@ Lives in `core/src/sim/` behind feature `sim`. **The implemented model, its assu
 - Wall clock per node: simulation time + configurable offset (for skew tests).
 - `InsecureTestVerifier`: a 64-byte tag derived from `(fixed secret, signed region)` via SHA-256. Honest sim nodes can produce it; adversary behaviors are not given the secret except where a scenario says so (the "attacker with own valid key" case uses honest signing on purpose).
 
+**TODO (docs sync):** the Model bullets, Metrics, and the Scenarios table below are the original plan and have not been checked line by line against `core/src/sim/` and `core/tests/sim.rs`. Use `docs/SIMULATOR.md` for the implemented model and scenario list.
+
 ### Topologies
 
-`line(n, spacing)` (15 m: neighbors only), `grid(w, h, spacing)` (15 m: 4-neighborhood), `random(n, w, h)`, `ring(n)`, `clusters`.
+As implemented (`core/src/sim/topology.rs`): explicit in-range edge lists, no positions. `line(n)`, `ring(n)`, `grid(w, h)` (4-neighborhood), `complete(n)`, `random_degree(n, degree, rng)` (connected, average degree about `degree`); `shift` offsets node indices so graphs can be combined (for example two clusters joined later by `Script::InRange`).
 
 ### Adversaries
 
-`Flooder`, `KeyChurnSpammer` (valid signature, new key per frame), `Forger` (invalid signatures), `Replayer`, `TtlInflater`, `TtlLowerer`, `TtlRaisingReplayer` (re-sends a seen frame with higher TTL), `IdSquatter`, `Garbage`, `Reconnector`.
+As implemented (`core/src/sim/adversary.rs`): endpoints with links but no `Node`, unpaced and without budgets of their own.
+- `Spammer`: validly signed `SOS` or `STATUS` frames, a new key per frame (`churn`, the planned KeyChurnSpammer) or one fixed key (flooder).
+- `Relayer` with `TtlMode`: `Keep` (replayer, immediate or at scheduled times), `Set(n)` (TTL inflater or lowerer), `Raise` (TTL-raising replayer).
+- `Forger`: `SOS` frames with invalid signatures, and id squatting (a different frame reusing a seen `(sender_key_id, message_id)`).
+- `Garbage`: random bytes as PDUs.
+- The planned Reconnector is a scenario script (S16: links dropped and re-established), not an adversary type.
 
 ### Metrics
 
