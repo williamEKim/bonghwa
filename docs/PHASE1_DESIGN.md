@@ -309,7 +309,7 @@ Consequence for store-and-forward: a stored beacon is forwarded only while its t
 
 An attacker who signs every frame with a new key bypasses per-key limits and is constrained by:
 - per-link frame budgets (step 4),
-- each source link may own at most 25% of each dedup partition and at most 25% of SOS store slots *(tunable)*; above that, new frames from that link are dropped (not evicting others),
+- each source link may own at most 25% of each dedup partition and at most 25% of SOS store slots *(tunable, `link_quota_percent`, `docs/PARAMETERS.md`)*. In the dedup cache a link at its share evicts its own oldest entry and its new frame is still accepted; a full partition evicts its oldest entry overall. In the SOS store a link at its share has new incidents refused; when the store is full, the oldest entry of the largest group is evicted if the new entry's group is smaller (so a heavier link's entry can be evicted). Eviction inside the share was tried and reverted (`docs/SIMULATOR.md`, finding 2b),
 - the global relay budget (5.6).
 
 With several attacker devices, each on its own link, the quota multiplies. The simulator measures this (S17).
