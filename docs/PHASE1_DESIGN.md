@@ -44,7 +44,7 @@ core/
   src/
     lib.rs                  #![forbid(unsafe_code)], re-exports, build_info()
     limits.rs               protocol constants from the spec (not configurable)
-    error.rs                DecodeError, EncodeError, FragError
+    error.rs                DecodeError, EncodeError, FragError, ReassemblyError
     ids.rs                  MessageId, KeyId, PublicKey
     time.rs                 Instant (monotonic ms), UnixSeconds, Now
     wire/
@@ -58,18 +58,26 @@ core/
       reassembler.rs        per-link, in-order, bounded, timed
     --- step 2 ---
     config.rs               Config with defaults
-    rng.rs                  RandomSource trait
-    auth.rs                 Verifier, Signer traits; AcceptAll (unauthenticated);
-                            InsecureTestVerifier (cfg(any(test, feature = "sim")))
+    rng.rs                  RandomSource trait; SplitMix64 (non-cryptographic, sim and tests)
+    auth.rs                 Verifier, Signer traits; AcceptAll, NullSigner (unauthenticated);
+                            InsecureTestVerifier, InsecureTestSigner (cfg(any(test, feature = "sim")))
+    events.rs               EventQueue: bounded pending AppEvents, drop order, DroppedEvents
     dedup.rs                partitioned, bounded, expiring duplicate cache
     ratelimit.rs            TokenBucket, KeyedLimiter (bounded LRU map of buckets)
-    peers.rs                PeerTable: link state, buckets, reassembler, counters
-    queue.rs                per-link priority outbound queues, shared frame storage
+    peers.rs                PeerTable: link state, buckets, reassembler, counters; LinkRole;
+                            MAX_LINKS_PER_KEY
+    queue.rs                per-link outbound queue: 4 priority classes, flows, DRR,
+                            shared frame storage (5.6)
     sos.rs                  SosStore: latest SOS per incident, supersede, store-and-forward
-    relay.rs                receive pipeline and relay decision
-    node.rs                 Node: the public sans-I/O API, timers
+    relay.rs                relay policy helpers: max TTL, priority, dedup partition,
+                            signed-region digest, freshness check
+    node.rs                 Node: the public sans-I/O API, receive pipeline, relay
+                            scheduler, transmit pacing, own messages, timers
     --- step 3 ---
     sim/                    (feature sim) simulator, see section 6
+      mod.rs                Sim, link model, scripted events, trace hash
+      topology.rs           in-range graphs: line, ring, grid, complete, random_degree
+      adversary.rs          Adversary trait and endpoints (Spammer, Relayer, Forger, Garbage)
   tests/                    integration tests (sim scenarios require feature sim)
   fuzz/                     cargo-fuzz crate, see section 7
 spec/test-vectors/          JSON vectors, checked by core/tests/vectors.rs
@@ -142,7 +150,10 @@ Against, and how they are handled:
 pub trait RandomSource { fn fill(&mut self, dest: &mut [u8]); }
 
 pub enum Verdict { Valid, Invalid }
-pub trait Verifier { fn verify(&self, frame: &Frame, signed_region: &[u8]) -> Verdict; }
+pub trait Verifier {
+    fn verify(&self, frame: &Frame, signed_region: &[u8]) -> Verdict;
+    fn authenticates(&self) -> bool { true } // false: InsecureBuild event, SOS_CANCEL not honored (Q8)
+}
 
 pub trait Signer {
     fn public_key(&self) -> PublicKey;          // KeyId derived by core
@@ -152,9 +163,10 @@ pub trait Signer {
 }
 
 impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
-    pub fn new(config: Config, now: Now, rng: R, verifier: V, signer: S) -> Self;
+    pub fn new(config: Config, now: Now, rng: R, verifier: V, signer: S) -> Result<Self, NodeError>;
+        // NodeError::Config if Config::validate fails, NodeError::Sign if the initial rotation fails
 
-    pub fn link_up(&mut self, now: Now, link: LinkId, max_write_len: u16) -> Result<(), LinkRejected>;
+    pub fn link_up(&mut self, now: Now, link: LinkId, max_write_len: u16, role: LinkRole) -> Result<(), LinkRejected>;
     pub fn link_down(&mut self, now: Now, link: LinkId);
     pub fn handle_pdu(&mut self, now: Now, link: LinkId, pdu: &[u8]);
     pub fn handle_timeout(&mut self, now: Now);
@@ -165,9 +177,13 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     pub fn poll_timeout(&self) -> Option<Instant>;     // monotonic deadline
 
     pub fn send_sos(&mut self, now: Now, sos: SosRequest) -> Result<IncidentId, SendError>;
+    pub fn update_sos(&mut self, sos: SosRequest) -> Result<(), SendError>; // contents of later beacons
     pub fn cancel_sos(&mut self, now: Now, reason: CancelReason) -> Result<(), SendError>;
     pub fn send_status(&mut self, now: Now, status: StatusRequest) -> Result<MessageId, SendError>;
     pub fn send_responder_ack(&mut self, now: Now, to: SosRef) -> Result<MessageId, SendError>;
+
+    // Read-only accessors (stats, sizes, occupancy, stored SOS, peer key and stats) are omitted here;
+    // see `core/src/node.rs`.
 }
 ```
 
