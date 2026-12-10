@@ -20,7 +20,7 @@ Values marked *(tunable)* are starting points to be adjusted from simulator resu
 | Q6 | `message_id` 8 bytes (as recommended). | 3 |
 | Q7 | Counter-based suppression with jitter. | 5.1 |
 | Q8 | In the `unauthenticated` build, `SOS_CANCEL` is shown but does not stop relaying or storing the SOS. | 5.5 |
-| Q9 | STATUS free text up to 120 bytes. UTF-8, control and bidi characters rejected at decode. UI must not auto-link URLs. | 3, `docs/INTEGRATION.md` |
+| Q9 | STATUS free text up to 120 bytes. UTF-8. Rejected at decode (and by `Text::new`): `Cc` control characters, U+2028, U+2029, and every `Cf` format character (Unicode 16.0, plus the whole tag block), bidi controls included; U+200D ZERO WIDTH JOINER is the only `Cf` character allowed. UI must not auto-link URLs. | 3, `docs/INTEGRATION.md` |
 | Q10 | Drop unknown types; flags split into critical and ignorable. | 3 |
 | Q11 | Fuzz build on every push; 60 s smoke run per target on `main`. | 7 |
 | Q12 | `std` core. | 1 |
