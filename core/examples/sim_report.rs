@@ -962,7 +962,7 @@ fn fair() {
         "S21: line V(0) - M(1) - X(2), every key-churn SOS spam device (2/s) in range of M and X from 5 s; V sends at 10 min and dies 70 s later; L links to X at 12 min; read at 13 min. S17: 20 nodes, average degree 4, each device a key-churn SOS and a STATUS spammer (50/s each) next to three nodes; genuine SOS from node 19 at 60 s; run 5 min; delivery over honest nodes within 9 hops. Latency: from the SOS to the first display, over all (node, seed) displays. Verify/spam: signature verifications summed over honest nodes divided by spam frames generated. {MSEEDS} seeds (same as S21m and S17m).\n"
     );
     println!(
-        "| Case | Devices | Genuine shown | Delivery | Latency p50 | Latency p95 | Verify/spam | Relay budget drops/node | Frame budget drops/node |"
+        "| Case | Devices | Genuine shown | Delivery | Latency p50 | Latency p95 | Verify/spam | Relay drops/node | Frame budget drops/node |"
     );
     println!("|---|---|---|---|---|---|---|---|---|");
     for devices in [1usize, 4] {
@@ -994,7 +994,7 @@ fn fair() {
             for i in 1..4 {
                 let st = sim.node(i).unwrap().stats();
                 ver += st.verifications;
-                bdrop += st.relay_budget_dropped;
+                bdrop += st.relay_budget_dropped + st.relay_share_dropped;
                 fdrop += st.rate_limited;
             }
             spam += devices as u64 * spam_frames(5_000, 13 * MIN, 500, 1);
@@ -1055,7 +1055,7 @@ fn fair() {
             for i in 0..n {
                 let st = sim.node(i).unwrap().stats();
                 ver += st.verifications;
-                bdrop += st.relay_budget_dropped;
+                bdrop += st.relay_budget_dropped + st.relay_share_dropped;
                 fdrop += st.rate_limited;
             }
             spam += devices as u64 * 2 * spam_frames(0, 60_000 + 5 * MIN, 100, 5);

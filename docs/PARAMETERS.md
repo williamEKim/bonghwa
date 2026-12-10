@@ -21,6 +21,8 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `link_bytes` | `4096 / 1000 ms, burst 8192` | bytes | No basis; estimate. About 3x the byte rate of the critical frame budget at the largest frame (4 x 315 B/s), so frame budgets bind first. | `core/src/config.rs` | S5, S16 |
 | `link_critical_frames` | `4 / 1000 ms, burst 16` | frames | No basis; estimate. One relayed beacon per incident per 30 s needs far less; burst covers store-and-forward of up to 16 stored beacons on a new link. | `core/src/config.rs` | S5, S17, S21 |
 | `link_normal_frames` | `8 / 1000 ms, burst 16` | frames | No basis; estimate. | `core/src/config.rs` | S10, S16 |
+| `link_tx_critical_frames` | `4 / 1000 ms, burst 12` | frames | Derived: the receiver's `link_critical_frames` rate, with a smaller burst to absorb delivery jitter. A neighbor that sends faster than the receiver accepts loses frames at random at the receiver; pacing keeps them in the sender's queue, where flows are scheduled fairly (FAIR sweep). Assumes the peer runs the same budgets. | `core/src/config.rs` | FAIR, S17, S21 |
+| `link_tx_normal_frames` | `8 / 1000 ms, burst 12` | frames | Derived: the receiver's `link_normal_frames` rate, smaller burst, as above. | `core/src/config.rs` | FAIR, S10 |
 | `hello_rekey` | `1 / 30000 ms, burst 2` | HELLOs | Maintainer decision (step 2 review). Legitimate key changes happen every 15 min or after an incident; burst 2 covers a rotation right after link setup. | `core/src/config.rs` | S16 |
 | `malformed_limit` | `8` | inputs | No basis; estimate. Tolerates occasional corruption; a stream of garbage gets disconnected within a minute. | `core/src/config.rs` | S16 |
 | `malformed_window_ms` | `60000` | ms | No basis; estimate. | `core/src/config.rs` | S16 |
@@ -42,7 +44,7 @@ Scenario IDs: S1-S19 are in `docs/PHASE1_DESIGN.md` section 6. S20 (density and 
 | `sos_store_capacity` | `64` | incidents | No basis; estimate. | `core/src/config.rs` | S11, S19, S21, S22 |
 | `sos_store_ttl_ms` | `3600000` | ms | Maintainer decision (Q16 option C): 60 min location retention, capped by `MAX_SOS_RETENTION_MS`. The node uses `min(sos_store_ttl_ms, 1000 x max(sos_display_window_s, freshness_past_s))`, so lowering the display window shortens retention. | `core/src/config.rs` | S19, S22, S23 |
 | `sos_display_window_s` | `3600` | s | Maintainer decision (Q16 option C): an SOS 20-60 min old is shown as late, never relayed or stored; stored beacons up to this age go to new links with TTL 0. The app may lower it (at most `MAX_SOS_RETENTION_MS`). Window length not swept. | `core/src/config.rs` | S22, S23 |
-| `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst so a new link is not rate-limited by its own store-and-forward. | `core/src/config.rs` | S11, S21 |
+| `sos_forward_per_link` | `16` | beacons | Derived: matches the `link_critical_frames` burst; outbound pacing sends the first 12 at once and the rest at 4 per second. | `core/src/config.rs` | S11, S21 |
 | `jitter_critical_ms` | `10..=100` | ms | No basis; estimate. Swept in S20j (`docs/SIMULATOR.md`); not changed. | `core/src/config.rs` | S20, S20j |
 | `jitter_other_ms` | `50..=500` | ms | No basis; estimate. | `core/src/config.rs` | S20 |
 | `suppress_sos` | `3` | duplicates | Maintainer decision (phase 1 hardening, item 5) from S20: k = 2-4 behaved almost the same, 6 was unreachable for most nodes. | `core/src/config.rs` | S20, S20j |

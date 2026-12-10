@@ -54,6 +54,24 @@ impl TokenBucket {
         }
     }
 
+    /// Milliseconds until `cost` tokens are available (0 if they are now).
+    /// Does not change the bucket. `cost` must not exceed the burst.
+    pub fn millis_until(&self, now: Instant, cost: u32) -> u64 {
+        let elapsed = now.saturating_millis_since(self.last);
+        let per_ms = u128::from(self.rate.per_ms.max(1));
+        let per_period = u128::from(self.rate.tokens.max(1)) * UNIT;
+        let level = self
+            .level
+            .saturating_add(u128::from(elapsed) * per_period / per_ms)
+            .min(self.capacity());
+        let need = u128::from(cost) * UNIT;
+        if level >= need {
+            return 0;
+        }
+        let ms = (need - level).saturating_mul(per_ms).div_ceil(per_period);
+        u64::try_from(ms).unwrap_or(u64::MAX).max(1)
+    }
+
     /// Whole tokens currently available.
     pub fn available(&mut self, now: Instant) -> u64 {
         self.refill(now);
@@ -145,6 +163,17 @@ mod tests {
             assert!(!b.try_take(t(now), 1), "at {now}");
         }
         assert!(b.try_take(t(20_000), 1));
+    }
+
+    #[test]
+    fn millis_until_matches_refill() {
+        let mut b = TokenBucket::new(Rate::per_second(4, 2), t(0));
+        assert_eq!(b.millis_until(t(0), 1), 0);
+        assert!(b.try_take(t(0), 2));
+        assert_eq!(b.millis_until(t(0), 1), 250);
+        assert_eq!(b.millis_until(t(100), 1), 150);
+        assert!(!b.try_take(t(249), 1));
+        assert!(b.try_take(t(250), 1));
     }
 
     #[test]

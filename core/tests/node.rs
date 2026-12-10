@@ -1195,3 +1195,114 @@ fn three_distinct_peers_suppress_the_relay() {
     ]);
     assert_eq!(relay_after_copies(&mut node, t, 1, &[2, 3, 4]), (0, 1));
 }
+
+// ---------------------------------------------------------------------
+// Ingress-fair relay and outbound pacing
+// ---------------------------------------------------------------------
+
+/// A node with links 1..=n up, actions and events drained.
+fn node_with_links(n: u64) -> TestNode {
+    let mut node = make(70)(0, now_at(0));
+    for l in 1..=n {
+        node.link_up(now_at(0), LinkId(l), WRITE_LEN, LinkRole::Central)
+            .unwrap();
+    }
+    let mut buf = [0u8; 512];
+    for l in 1..=n {
+        while node.poll_transmit(now_at(0), LinkId(l), &mut buf).is_some() {}
+    }
+    while node.poll_action().is_some() {}
+    while node.poll_event().is_some() {}
+    node
+}
+
+/// Frames written on `link` at `t` until `poll_transmit` returns `None`.
+fn written(node: &mut TestNode, t: u64, link: u64) -> Vec<Frame> {
+    let mut buf = [0u8; 512];
+    let mut out = Vec::new();
+    while let Some(n) = node.poll_transmit(now_at(t), LinkId(link), &mut buf) {
+        out.extend(frame_of(&buf[..n]));
+    }
+    out
+}
+
+#[test]
+fn frame_budget_is_charged_before_decoding() {
+    let mut node = node_with_links(1);
+    // SOS-typed garbage: the 17th is dropped by the budget (burst 16)
+    // without being parsed, so it is not counted as malformed.
+    let mut junk = vec![0u8; 40];
+    junk[0] = 9; // bad version
+    junk[bonghwa_core::wire::TYPE_OFFSET] = MessageType::Sos as u8;
+    for fid in 0..17u8 {
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&junk, fid));
+    }
+    let s = node.stats();
+    assert_eq!(s.malformed, 16);
+    assert_eq!(s.rate_limited, 1);
+}
+
+#[test]
+fn outbound_frames_are_paced_to_the_peer_budget() {
+    let mut node = node_with_links(2);
+    let mut rng = SplitMix64::new(71);
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    node.handle_timeout(now_at(1_200));
+    // Burst 12, then wait for tokens at 4 per second.
+    assert_eq!(written(&mut node, 1_200, 2).len(), 12);
+    let wake = node.poll_timeout().unwrap();
+    assert!(wake.as_millis() <= 1_200 + 250, "{wake:?}");
+    while node.poll_action().is_some() {}
+    node.handle_timeout(now_at(1_450));
+    let ready: Vec<_> = core::iter::from_fn(|| node.poll_action()).collect();
+    assert!(ready.contains(&bonghwa_core::Action::LinkReady(LinkId(2))));
+    assert_eq!(written(&mut node, 1_450, 2).len(), 1);
+    assert_eq!(node.stats().relayed, 16);
+}
+
+#[test]
+fn a_busy_ingress_link_does_not_delay_frames_from_another() {
+    // Link 1 sends 16 spam SOS, then link 3 one genuine SOS. On link 2 the
+    // genuine SOS goes out among the first frames, not after the spam
+    // (first-in first-out sent it last, as frame 16).
+    let mut node = node_with_links(3);
+    let mut rng = SplitMix64::new(72);
+    for fid in 0..16u8 {
+        let f = churn_frame(&mut rng, now_at(1_000), true);
+        node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, fid));
+    }
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(73));
+    let g = signed(&victim, UNIX_BASE + 1, 42, sos_payload(42, 0));
+    // Relay timers fire after 10-100 ms: the genuine relay is queued
+    // after nearly all of the spam.
+    node.handle_pdu(now_at(1_090), LinkId(3), &pdu_of(&g, 99));
+    let mut order = Vec::new();
+    for t in (1_200..6_000).step_by(250) {
+        node.handle_timeout(now_at(t));
+        order.extend(written(&mut node, t, 2));
+    }
+    assert_eq!(order.len(), 17);
+    let pos = order
+        .iter()
+        .position(|f| f.message_id == MessageId([42; 8]))
+        .unwrap();
+    assert!(pos <= 2, "genuine SOS sent as frame {pos}");
+}
+
+#[test]
+fn frames_the_peer_already_sent_are_not_sent_back() {
+    let mut node = node_with_links(3);
+    let mut rng = SplitMix64::new(74);
+    let f = churn_frame(&mut rng, now_at(1_000), true);
+    node.handle_pdu(now_at(1_000), LinkId(1), &pdu_of(&f, 1));
+    node.handle_timeout(now_at(1_200));
+    // The relay is queued on links 2 and 3; link 2 then sends the same
+    // frame before we write to it.
+    node.handle_pdu(now_at(1_201), LinkId(2), &pdu_of(&f, 2));
+    assert!(written(&mut node, 1_202, 2).is_empty());
+    assert_eq!(written(&mut node, 1_202, 3).len(), 1);
+    assert_eq!(node.stats().tx_skipped, 1);
+}

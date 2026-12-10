@@ -18,11 +18,10 @@ use crate::frag::Push;
 use crate::ids::{IncidentId, KeyId, MessageId};
 use crate::limits::MAX_FRAME_LEN;
 use crate::peers::{LinkId, LinkRejected, LinkRole, MAX_LINKS_PER_KEY, PeerTable};
-use crate::queue::{Priority, may_displace};
+use crate::queue::{Decision, Flow, NUM_FLOWS, Priority, Queued, TxClass, may_displace, tx_class};
 use crate::ratelimit::{KeyedLimiter, TokenBucket};
 use crate::relay::{
-    Freshness, MAX_RELAYS_PER_FRAME, digest, freshness, is_critical_class, max_ttl, origin_class,
-    partition, priority,
+    Freshness, MAX_RELAYS_PER_FRAME, digest, freshness, max_ttl, origin_class, partition, priority,
 };
 use crate::rng::{RandomSource, random_in, random_nonzero_id};
 use crate::sos::{Offer, Peek, SosKey, SosStore, StoredBeacon};
@@ -247,8 +246,16 @@ pub struct NodeStats {
     pub relayed: u64,
     /// Relays cancelled by duplicate suppression.
     pub relay_suppressed: u64,
-    /// Relays or store-and-forward sends dropped by the global budget.
+    /// Relays or store-and-forward sends dropped by the global budget
+    /// (relays now wait for it; see `relay_share_dropped`).
     pub relay_budget_dropped: u64,
+    /// Relays or store-and-forward sends waiting for the relay budget that
+    /// were dropped because their ingress link's share of the scheduler was
+    /// full.
+    pub relay_share_dropped: u64,
+    /// Queued frames not sent because the peer had already sent us the
+    /// same frame.
+    pub tx_skipped: u64,
     /// TTL-upgrade relays scheduled.
     pub upgrades: u64,
     /// Frames dropped from or refused by full queues.
@@ -284,6 +291,8 @@ pub struct Sizes {
     pub queued_frames: usize,
     /// Relays waiting for their jitter timer.
     pub pending_relays: usize,
+    /// Relays and store-and-forward sends waiting for the relay budget.
+    pub relay_ready: usize,
     /// Keys tracked by origination limits.
     pub origin_keys: usize,
     /// Events not yet polled.
@@ -300,6 +309,19 @@ struct PendingRelay {
     priority: Priority,
     due: Instant,
     upgrade: bool,
+    flow: Flow,
+}
+
+/// A relay (or store-and-forward send) waiting for the relay budget.
+#[derive(Debug, Clone)]
+struct ReadyRelay {
+    /// Dedup key; `None` for store-and-forward copies.
+    key: Option<DedupKey>,
+    frame: Arc<[u8]>,
+    priority: Priority,
+    upgrade: bool,
+    /// Store-and-forward: the one link to send on.
+    target: Option<LinkId>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +406,10 @@ pub struct Node<R, V, S> {
     incident: Option<Incident>,
     pending: BTreeMap<DedupKey, PendingRelay>,
     timers: BTreeSet<(Instant, DedupKey)>,
+    /// Relays waiting for the relay budget, per flow (ingress link).
+    ready: [VecDeque<ReadyRelay>; NUM_FLOWS],
+    /// Next flow in round-robin order.
+    ready_rr: usize,
     actions: VecDeque<Action>,
     events: EventQueue,
     stats: NodeStats,
@@ -419,6 +445,8 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             incident: None,
             pending: BTreeMap::new(),
             timers: BTreeSet::new(),
+            ready: core::array::from_fn(|_| VecDeque::new()),
+            ready_rr: 0,
             actions: VecDeque::new(),
             events: EventQueue::new(config.max_pending_events),
             stats: NodeStats::default(),
@@ -520,6 +548,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             sos_store: self.sos.len(),
             queued_frames: self.queued_total(),
             pending_relays: self.pending.len(),
+            relay_ready: self.ready.iter().map(VecDeque::len).sum(),
             origin_keys: self.origin.len(),
             events: self.events.len(),
             actions: self.actions.len(),
@@ -602,9 +631,57 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     /// Writes the next PDU for `link` into `buf` and returns its length.
     /// Call while the link can accept writes, until it returns `None`.
     /// `buf` should hold at least the link's `max_write_len` bytes.
+    ///
+    /// Frames are paced to the peer's per-link frame budgets
+    /// (`link_tx_critical_frames`, `link_tx_normal_frames`). When frames
+    /// wait only for pacing, this returns `None` and the node later emits
+    /// `Action::LinkReady` for the link (see `poll_timeout`).
     pub fn poll_transmit(&mut self, now: Now, link: LinkId, buf: &mut [u8]) -> Option<usize> {
-        self.observe(now);
-        self.peers.get_mut(link)?.queue.write_next(buf)
+        let mono = self.observe(now).mono;
+        let dedup = &self.dedup;
+        let peer = self.peers.get_mut(link)?;
+        let bit = slot_bit(peer.slot);
+        let crate::peers::Peer {
+            queue,
+            tx_critical,
+            tx_normal,
+            tx_wake,
+            ..
+        } = peer;
+        let mut skipped = 0u64;
+        let written = queue.write_next(buf, &mut |q: &Queued| {
+            let known = q
+                .key
+                .is_some_and(|k| dedup.get(&k).is_some_and(|e| e.seen_links & bit != 0));
+            if known {
+                skipped += 1;
+                return Decision::Skip;
+            }
+            let bucket = match tx_class(&q.frame) {
+                TxClass::Critical => &mut *tx_critical,
+                TxClass::Normal => &mut *tx_normal,
+            };
+            if bucket.try_take(mono, 1) {
+                Decision::Send
+            } else {
+                Decision::Wait
+            }
+        });
+        *tx_wake = None;
+        if written.is_none() && !queue.is_empty() {
+            let (crit, normal) = queue.waiting_tx_classes();
+            let wait = [
+                (crit, tx_critical.millis_until(mono, 1)),
+                (normal, tx_normal.millis_until(mono, 1)),
+            ]
+            .into_iter()
+            .filter(|(w, ms)| *w && *ms > 0)
+            .map(|(_, ms)| ms)
+            .min();
+            *tx_wake = wait.map(|ms| mono.saturating_add_millis(ms));
+        }
+        self.stats.tx_skipped = self.stats.tx_skipped.saturating_add(skipped);
+        written
     }
 
     /// When `handle_timeout` must be called next (monotonic).
@@ -623,7 +700,12 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
                     .saturating_add_millis(self.config.key_rotation_ms),
             ),
         }
+        if self.ready.iter().any(|q| !q.is_empty()) {
+            let ms = self.relay_budget.millis_until(self.now.mono, 1).max(1);
+            t.push(self.now.mono.saturating_add_millis(ms));
+        }
         for p in self.peers.iter() {
+            t.extend(p.tx_wake);
             t.push(p.next_hello);
             if !p.disconnect_requested {
                 t.push(
@@ -672,6 +754,23 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         if let Some(p) = self.peers.remove(link) {
             self.dedup.forget_slot(p.slot);
             self.sos.forget_slot(p.slot);
+            // The slot may be reused by a new link: frames that arrived on
+            // this one are scheduled as `Other` from now on.
+            let gone = Flow::Ingress(p.slot);
+            for peer in self.peers.iter_mut() {
+                peer.queue.retag(gone, Flow::Other);
+            }
+            for q in &mut self.ready {
+                q.retain(|r| r.target != Some(link));
+            }
+            let moved = self
+                .ready
+                .get_mut(gone.index())
+                .map(core::mem::take)
+                .unwrap_or_default();
+            for r in moved {
+                self.push_ready(Flow::Other, r);
+            }
             self.actions.retain(|a| match a {
                 Action::LinkReady(l) | Action::Disconnect(l) => *l != link,
             });
@@ -732,24 +831,26 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
 
     fn handle_frame(&mut self, now: Now, link: LinkId, bytes: &[u8]) {
         bump(&mut self.stats.frames_received);
-        let Ok(frame) = Frame::decode(bytes) else {
-            self.note_malformed(now, link);
-            return;
-        };
         let Some(peer) = self.peers.get_mut(link) else {
             return;
         };
         let slot = peer.slot;
-        let allowed = if is_critical_class(&frame.payload) {
-            peer.critical.try_take(now.mono, 1)
-        } else {
-            peer.normal.try_take(now.mono, 1)
+        // The frame budget is charged from the raw type byte, before the
+        // frame is decoded or verified. Unknown or missing types are
+        // charged to the normal budget (and then fail to decode).
+        let allowed = match tx_class(bytes) {
+            TxClass::Critical => peer.critical.try_take(now.mono, 1),
+            TxClass::Normal => peer.normal.try_take(now.mono, 1),
         };
         if !allowed {
             bump(&mut peer.stats.frames_limited);
             bump(&mut self.stats.rate_limited);
             return;
         }
+        let Ok(frame) = Frame::decode(bytes) else {
+            self.note_malformed(now, link);
+            return;
+        };
         let Ok(region) = signed_region(bytes) else {
             self.note_malformed(now, link);
             return;
@@ -859,7 +960,8 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
         let relay = self.deliver(now, link, slot, &frame, bytes, dg, eff_ttl, clock_suspect);
         if relay && eff_ttl > 0 {
-            self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, false);
+            let frame = with_ttl(bytes, eff_ttl - 1);
+            self.schedule_relay(now, key, frame, prio, false, Flow::Ingress(slot));
         }
     }
 
@@ -904,7 +1006,8 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
         e.upgraded = true;
         bump(&mut self.stats.upgrades);
-        self.schedule_relay(now, key, with_ttl(bytes, eff_ttl - 1), prio, true);
+        let frame = with_ttl(bytes, eff_ttl - 1);
+        self.schedule_relay(now, key, frame, prio, true, Flow::Ingress(slot));
     }
 
     /// True if a copy arriving on `slot` comes from a source not yet in
@@ -1155,7 +1258,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             && inc.cancel.is_none()
         {
             let frame = inc.last_frame.clone();
-            self.enqueue(link, frame, Priority::Critical);
+            self.enqueue(link, frame, Priority::Critical, Flow::Own, None);
         }
         let past = self.display_window_s();
         let list = self.sos.forwardable(
@@ -1164,19 +1267,22 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             Some(peer_key),
             self.config.sos_forward_per_link,
         );
+        // Stored beacons share the relay budget with relays, as one more
+        // flow of the relay scheduler.
         for b in list {
-            if !self.relay_budget.try_take(now.mono, 1) {
-                bump(&mut self.stats.relay_budget_dropped);
-                break;
-            }
             let fresh = u64::from(b.timestamp) + u64::from(self.config.freshness_past_s)
                 >= u64::from(now.unix.0);
             let ttl = if fresh { b.ttl.saturating_sub(1) } else { 0 };
-            let frame = with_ttl(&b.frame, ttl);
-            if self.enqueue(link, frame, Priority::Critical) {
-                bump(&mut self.stats.stored_forwarded);
-            }
+            let r = ReadyRelay {
+                key: None,
+                frame: with_ttl(&b.frame, ttl),
+                priority: Priority::Critical,
+                upgrade: false,
+                target: Some(link),
+            };
+            self.push_ready(Flow::Other, r);
         }
+        self.drain_relays(now);
     }
 
     /// Oldest SOS age, in seconds, that is still shown or handed to a new
@@ -1265,6 +1371,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         frame: Arc<[u8]>,
         prio: Priority,
         upgrade: bool,
+        flow: Flow,
     ) {
         bump(&mut self.stats.relays_scheduled);
         let (lo, hi) = if prio == Priority::Critical {
@@ -1280,6 +1387,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             priority: prio,
             due,
             upgrade,
+            flow,
         };
         if let Some(old) = self.pending.insert(key, p) {
             self.timers.remove(&(old.due, key));
@@ -1312,17 +1420,133 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             }
             self.timers.pop_first();
             if let Some(p) = self.pending.remove(&key) {
-                self.fire_relay(now, key, p);
+                self.fire_relay(key, p);
             }
         }
+        self.drain_relays(now);
     }
 
-    fn fire_relay(&mut self, now: Now, key: DedupKey, p: PendingRelay) {
+    /// The jitter timer of a relay fired: unless suppressed, it waits for
+    /// the relay budget in its flow's share of the scheduler.
+    fn fire_relay(&mut self, key: DedupKey, p: PendingRelay) {
         let k = self.suppress_threshold(p.priority);
-        let Some(e) = self.dedup.get_mut(&key) else {
+        let Some(e) = self.dedup.get(&key) else {
             return;
         };
         if !p.upgrade && e.dup_sources >= k {
+            bump(&mut self.stats.relay_suppressed);
+            return;
+        }
+        if e.relays >= MAX_RELAYS_PER_FRAME {
+            return;
+        }
+        let r = ReadyRelay {
+            key: Some(key),
+            frame: p.frame,
+            priority: p.priority,
+            upgrade: p.upgrade,
+            target: None,
+        };
+        self.push_ready(p.flow, r);
+    }
+
+    /// Frames (or relays) one ingress link may have waiting in a link queue
+    /// or in the relay scheduler.
+    fn flow_share(&self) -> usize {
+        (self
+            .config
+            .link_queue_capacity
+            .saturating_mul(self.config.link_quota_percent)
+            / 100)
+            .max(1)
+    }
+
+    /// Adds a relay to its flow's queue in the relay scheduler. A full
+    /// share drops that flow's oldest relay of the least important class
+    /// present, or the new one if it is less important.
+    fn push_ready(&mut self, flow: Flow, r: ReadyRelay) {
+        let share = self.flow_share();
+        let Some(q) = self.ready.get_mut(flow.index()) else {
+            return;
+        };
+        if q.len() >= share {
+            bump(&mut self.stats.relay_share_dropped);
+            let lowest = q.iter().map(|x| x.priority).max();
+            match lowest {
+                Some(low) if may_displace(low, r.priority) => {
+                    if let Some(i) = q.iter().position(|x| x.priority == low) {
+                        q.remove(i);
+                    }
+                }
+                _ => return,
+            }
+        }
+        q.push_back(r);
+    }
+
+    /// Sends waiting relays while the relay budget has tokens: the most
+    /// important class first, and inside it round robin over flows, one
+    /// relay per turn. Work-conserving: an idle flow takes no turns.
+    fn drain_relays(&mut self, now: Now) {
+        loop {
+            let Some(best) = self
+                .ready
+                .iter()
+                .flat_map(|q| q.iter().map(|r| r.priority))
+                .min()
+            else {
+                return;
+            };
+            if self.relay_budget.millis_until(now.mono, 1) > 0 {
+                return;
+            }
+            let start = self.ready_rr;
+            let Some(f) = (0..NUM_FLOWS).map(|k| (start + k) % NUM_FLOWS).find(|f| {
+                self.ready
+                    .get(*f)
+                    .is_some_and(|q| q.iter().any(|r| r.priority == best))
+            }) else {
+                return;
+            };
+            self.ready_rr = (f + 1) % NUM_FLOWS;
+            let Some(q) = self.ready.get_mut(f) else {
+                return;
+            };
+            let Some(r) = q
+                .iter()
+                .position(|r| r.priority == best)
+                .and_then(|i| q.remove(i))
+            else {
+                return;
+            };
+            self.send_ready(now, Flow::from_index(f), r);
+        }
+    }
+
+    fn send_ready(&mut self, now: Now, flow: Flow, r: ReadyRelay) {
+        let Some(key) = r.key else {
+            // Store-and-forward to one new link.
+            let Some(link) = r.target else {
+                return;
+            };
+            if self.peers.get(link).is_none() {
+                return;
+            }
+            if !self.relay_budget.try_take(now.mono, 1) {
+                bump(&mut self.stats.relay_budget_dropped);
+                return;
+            }
+            if self.enqueue(link, r.frame, r.priority, flow, None) {
+                bump(&mut self.stats.stored_forwarded);
+            }
+            return;
+        };
+        // Re-check: duplicates may have arrived while it waited.
+        let k = self.suppress_threshold(r.priority);
+        let Some(e) = self.dedup.get_mut(&key) else {
+            return;
+        };
+        if !r.upgrade && e.dup_sources >= k {
             bump(&mut self.stats.relay_suppressed);
             return;
         }
@@ -1343,7 +1567,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             .map(|peer| peer.link)
             .collect();
         for link in targets {
-            self.enqueue(link, p.frame.clone(), p.priority);
+            self.enqueue(link, r.frame.clone(), r.priority, flow, Some(key));
         }
     }
 
@@ -1351,52 +1575,66 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         self.peers.iter().map(|p| p.queue.len()).sum()
     }
 
-    /// Queues a frame on a link, applying per-link and global caps.
-    fn enqueue(&mut self, link: LinkId, frame: Arc<[u8]>, prio: Priority) -> bool {
+    /// Queues a frame on a link, applying the flow share, the link cap, and
+    /// the global cap. Each cap drops the oldest frame of the longest flow
+    /// in the least important class present, never a frame more important
+    /// than the new one.
+    fn enqueue(
+        &mut self,
+        link: LinkId,
+        frame: Arc<[u8]>,
+        prio: Priority,
+        flow: Flow,
+        key: Option<DedupKey>,
+    ) -> bool {
         let link_cap = self.config.link_queue_capacity;
         let global_cap = self.config.global_queue_capacity;
+        let share = self.flow_share();
         {
             let Some(peer) = self.peers.get_mut(link) else {
                 return false;
             };
-            if peer.queue.len() >= link_cap {
-                match peer.queue.lowest_priority() {
+            if flow != Flow::Own && peer.queue.flow_len(flow) >= share {
+                bump(&mut self.stats.queue_dropped);
+                match peer.queue.flow_lowest_priority(flow) {
                     Some(low) if may_displace(low, prio) => {
-                        peer.queue.drop_oldest(low);
-                        bump(&mut self.stats.queue_dropped);
+                        peer.queue.drop_oldest(low, flow);
                     }
-                    _ => {
-                        bump(&mut self.stats.queue_dropped);
-                        return false;
+                    _ => return false,
+                }
+            }
+            if peer.queue.len() >= link_cap {
+                bump(&mut self.stats.queue_dropped);
+                match peer.queue.victim() {
+                    Some((low, vf, _)) if may_displace(low, prio) => {
+                        peer.queue.drop_oldest(low, vf);
                     }
+                    _ => return false,
                 }
             }
         }
         if self.queued_total() >= global_cap {
+            bump(&mut self.stats.queue_dropped);
             let victim = self
                 .peers
                 .iter()
-                .filter_map(|p| p.queue.lowest_priority().map(|l| (l, p.link)))
-                .max_by_key(|(l, lk)| (*l, core::cmp::Reverse(*lk)));
+                .filter_map(|p| p.queue.victim().map(|(c, f, n)| (c, n, p.link, f)))
+                .max_by_key(|(c, n, l, _)| (*c, *n, core::cmp::Reverse(*l)));
             match victim {
-                Some((low, vlink)) if may_displace(low, prio) => {
+                Some((low, _, vlink, vf)) if may_displace(low, prio) => {
                     if let Some(vp) = self.peers.get_mut(vlink) {
-                        vp.queue.drop_oldest(low);
+                        vp.queue.drop_oldest(low, vf);
                     }
-                    bump(&mut self.stats.queue_dropped);
                 }
-                _ => {
-                    bump(&mut self.stats.queue_dropped);
-                    return false;
-                }
+                _ => return false,
             }
         }
         let Some(peer) = self.peers.get_mut(link) else {
             return false;
         };
-        let was_idle = peer.queue.is_idle();
-        peer.queue.push(frame, prio);
-        if was_idle {
+        let signal = peer.queue.is_idle() || peer.tx_wake.is_some();
+        peer.queue.push(Queued { frame, key }, prio, flow);
+        if signal {
             self.push_action(Action::LinkReady(link));
         }
         true
@@ -1470,8 +1708,9 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             let _ = self.dedup.insert(now.mono, own.key, part, entry);
             self.drop_removed_relays();
         }
+        let key = own.partition.map(|_| own.key);
         for link in self.peers.links() {
-            self.enqueue(link, own.frame.clone(), own.priority);
+            self.enqueue(link, own.frame.clone(), own.priority, Flow::Own, key);
         }
     }
 
@@ -1485,7 +1724,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             active_sos: active,
         });
         if let Ok(own) = self.originate(now, payload, 0, None, 0) {
-            self.enqueue(link, own.frame, Priority::Control);
+            self.enqueue(link, own.frame, Priority::Control, Flow::Own, None);
         }
     }
 
@@ -1515,7 +1754,7 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
             ref_sos_seq: seq,
         });
         if let Ok(own) = self.originate(now, payload, 0, None, 0) {
-            self.enqueue(link, own.frame, Priority::Control);
+            self.enqueue(link, own.frame, Priority::Control, Flow::Own, None);
         }
     }
 
@@ -1731,7 +1970,12 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         let idle = self.config.peer_idle_timeout_ms;
         let mut hello_due = Vec::new();
         let mut idle_links = Vec::new();
+        let mut paced = Vec::new();
         for p in self.peers.iter_mut() {
+            if p.tx_wake.is_some_and(|t| t <= now.mono) {
+                p.tx_wake = None;
+                paced.push(p.link);
+            }
             if p.next_hello <= now.mono {
                 p.next_hello = now.mono.saturating_add_millis(interval);
                 hello_due.push(p.link);
@@ -1745,6 +1989,9 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
         }
         for link in idle_links {
             self.request_disconnect(link);
+        }
+        for link in paced {
+            self.push_action(Action::LinkReady(link));
         }
     }
 }

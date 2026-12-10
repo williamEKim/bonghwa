@@ -537,6 +537,9 @@ pub fn run(ops: &[Op]) -> Summary {
         assert!(s.queued_frames <= config.global_queue_capacity);
         // Pending relays belong to cached entries only.
         assert!(s.pending_relays <= s.dedup_critical + s.dedup_normal);
+        // Relays waiting for the budget: one share per flow.
+        let share = quota(config.link_queue_capacity, config.link_quota_percent);
+        assert!(s.relay_ready <= bonghwa_core::queue::NUM_FLOWS * share);
         assert!(s.origin_keys <= config.origin_table_capacity);
         assert!(s.events == 0 && s.actions == 0);
         assert!(s.reassembly_bytes <= s.peers * MAX_FRAME_LEN);
