@@ -166,15 +166,19 @@ impl SosStore {
     /// must be rejected.
     ///
     /// Policy: a link may hold at most its quota. A link at its quota gives
-    /// up one of its own entries for the new incident: the one confirmed by
-    /// the fewest links, then the oldest (`docs/THREAT_MODEL.md`,
-    /// store-and-forward crowding). A new incident is therefore never
-    /// refused for quota, so spam that shares the genuine beacon's arrival
-    /// link cannot lock it out; it can still push it out. When the store is
-    /// full, the oldest entry of the largest group is evicted, but only if
-    /// the new entry's group is smaller than that group. A flooding link
-    /// therefore only displaces its own entries or those of other heavy
-    /// contributors.
+    /// up one of its own entries for the new incident: the one least
+    /// recently stored or refreshed by a newer beacon
+    /// (`docs/THREAT_MODEL.md`, store-and-forward crowding). The number of
+    /// links that delivered an entry is not used: it is not evidence that
+    /// an incident is real, and inside a share fed by a relaying neighbor
+    /// it would keep an attacker's spam, confirmed over a second link of
+    /// its own, ahead of a genuine beacon that came one way. A new incident
+    /// is never refused for quota, so spam that shares the genuine beacon's
+    /// arrival link cannot lock it out; it can still push it out. When the
+    /// store is full, the oldest entry of the largest group is evicted, but
+    /// only if the new entry's group is smaller than that group. A flooding
+    /// link therefore only displaces its own entries or those of other
+    /// heavy contributors.
     fn make_room(&mut self, slot: Option<u8>) -> bool {
         let counts = self.group_counts();
         let mine = counts.get(group(slot)).copied().unwrap_or(0);
@@ -183,7 +187,7 @@ impl SosStore {
                 .map
                 .iter()
                 .filter(|(_, s)| s.source_slot == slot)
-                .min_by_key(|(k, s)| (s.link_count, s.stored_at, **k))
+                .min_by_key(|(k, s)| (s.stored_at, **k))
                 .map(|(k, _)| *k);
             return match victim {
                 Some(k) => {
@@ -327,11 +331,15 @@ impl SosStore {
     /// peer's own key), never cancelled incidents. At most `limit`.
     ///
     /// Order (`docs/THREAT_MODEL.md`, store-and-forward crowding):
-    /// 1. incidents that arrived over at least two distinct links first;
-    /// 2. within that tier, alternate between the links the incidents
-    ///    first arrived on (detached incidents form one more group), so one
-    ///    link cannot fill the list;
-    /// 3. within a link, newest timestamp first.
+    /// 1. alternate between the links the incidents first arrived on
+    ///    (detached incidents form one more group), one incident per link
+    ///    per turn, so one link cannot fill the list;
+    /// 2. within a link, incidents that arrived over at least two distinct
+    ///    links first, then newest timestamp first.
+    ///
+    /// The number of links that delivered an incident is not evidence that
+    /// it is real (an attacker with two links confirms its own spam), so it
+    /// never lets one link's incidents go ahead of another link's turn.
     pub fn forwardable(
         &self,
         now_unix: u32,
@@ -339,9 +347,8 @@ impl SosStore {
         exclude: Option<KeyId>,
         limit: usize,
     ) -> Vec<StoredBeacon> {
-        // tier -> group -> beacons (newest first after sorting)
-        let mut tiers: [BTreeMap<usize, Vec<(&SosKey, &StoredBeacon)>>; 2] =
-            [BTreeMap::new(), BTreeMap::new()];
+        // group -> (confirmed, beacon); sorted per group below
+        let mut groups: BTreeMap<usize, Vec<(&SosKey, &StoredBeacon, bool)>> = BTreeMap::new();
         for (k, s) in &self.map {
             let State::Active(b) = &s.state else {
                 continue;
@@ -352,37 +359,38 @@ impl SosStore {
             {
                 continue;
             }
-            let tier = usize::from(s.link_count < 2);
-            if let Some(t) = tiers.get_mut(tier) {
-                t.entry(group(s.source_slot)).or_default().push((k, b));
-            }
+            groups
+                .entry(group(s.source_slot))
+                .or_default()
+                .push((k, b, s.link_count >= 2));
         }
+        let mut iters: Vec<std::vec::IntoIter<(&SosKey, &StoredBeacon, bool)>> = groups
+            .into_values()
+            .map(|mut v| {
+                v.sort_by(|a, b| {
+                    b.2.cmp(&a.2)
+                        .then(b.1.timestamp.cmp(&a.1.timestamp))
+                        .then(a.0.cmp(b.0))
+                });
+                v.into_iter()
+            })
+            .collect();
         let mut out = Vec::new();
-        for tier in tiers {
-            let mut groups: Vec<std::vec::IntoIter<(&SosKey, &StoredBeacon)>> = tier
-                .into_values()
-                .map(|mut v| {
-                    v.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp).then(a.0.cmp(b.0)));
-                    v.into_iter()
-                })
-                .collect();
-            loop {
-                let mut progressed = false;
-                for g in &mut groups {
-                    if out.len() >= limit {
-                        return out;
-                    }
-                    if let Some((_, b)) = g.next() {
-                        out.push(b.clone());
-                        progressed = true;
-                    }
+        loop {
+            let mut progressed = false;
+            for g in &mut iters {
+                if out.len() >= limit {
+                    return out;
                 }
-                if !progressed {
-                    break;
+                if let Some((_, b, _)) = g.next() {
+                    out.push(b.clone());
+                    progressed = true;
                 }
             }
+            if !progressed {
+                return out;
+            }
         }
-        out
     }
 
     /// Active (not cancelled) beacons with a timestamp within `past_s` of
@@ -555,31 +563,35 @@ mod tests {
     }
 
     #[test]
-    fn quota_eviction_prefers_unconfirmed_then_oldest() {
+    fn quota_eviction_takes_the_oldest_and_ignores_confirmation() {
         // capacity 8, quota 25 % = 2 per link
         let mut s = SosStore::new(8, 1_000_000, 25);
         s.offer(t(0), key(1), beacon(0, 1, 1), Some(0));
         s.offer(t(1), key(2), beacon(0, 1, 1), Some(0));
-        // Key 1 (older) was also heard on link 5: key 2 goes first.
+        // Key 1 was also heard on link 5 (an attacker can arrange that):
+        // it is still the oldest, so it goes.
         s.note_link(&key(1), 5);
         assert_eq!(s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert!(s.has_active(&key(1)));
-        assert!(!s.has_active(&key(2)));
-        // Both remaining entries of slot 0 are unconfirmed except key 1:
-        // the oldest unconfirmed (key 3) goes next.
-        assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert!(s.has_active(&key(1)) && !s.has_active(&key(3)));
-        // A newer beacon of a stored incident uses the same entry.
+        assert!(!s.has_active(&key(1)));
+        assert!(s.has_active(&key(2)) && s.has_active(&key(3)));
+        // A newer beacon refreshes an entry: key 2 is refreshed at t(3), so
+        // key 3 is now the oldest.
         assert_eq!(
-            s.offer(t(4), key(4), beacon(1, 2, 1), Some(0)),
+            s.offer(t(3), key(2), beacon(1, 2, 1), Some(0)),
             Offer::Updated
         );
+        assert_eq!(s.offer(t(4), key(4), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert!(s.has_active(&key(2)) && !s.has_active(&key(3)));
+        // Other links' entries are never taken for this link's quota.
+        s.offer(t(5), key(9), beacon(0, 1, 1), Some(1));
+        assert_eq!(s.offer(t(6), key(5), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert!(s.has_active(&key(9)));
         assert_eq!(s.occupancy_by_slot()[0], 2);
-        assert_eq!(s.stats().quota_evicted, 2);
+        assert_eq!(s.stats().quota_evicted, 3);
     }
 
     #[test]
-    fn forwardable_alternates_links_and_prefers_confirmed() {
+    fn forwardable_alternates_links_and_orders_within_a_link() {
         let mut s = SosStore::new(64, 1_000_000, 100);
         // Link 0 floods ten newer incidents; link 1 has one older incident.
         for n in 0..10u8 {
@@ -594,13 +606,9 @@ mod tests {
         let f = s.forwardable(2_100, 1_200, None, 2);
         let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
         assert_eq!(ts, vec![2_009, 1_000], "one per link before newest-first");
-        // An incident also heard on a second link goes first.
-        s.offer(t(1), key(12), beacon(0, 2_002, 2), Some(3));
-        let f = s.forwardable(2_100, 1_200, None, 3);
-        let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
-        assert_eq!(ts, vec![2_002, 2_009, 1_000]);
-        // A duplicate noted on another link counts the same way.
-        s.note_link(&key(1), 4);
+        // Within link 0, an incident also heard on a second link goes first,
+        // but it does not take link 1's turn.
+        s.note_link(&key(12), 3);
         let f = s.forwardable(2_100, 1_200, None, 3);
         let ts: Vec<u32> = f.iter().map(|b| b.timestamp).collect();
         assert_eq!(ts, vec![2_002, 1_000, 2_009]);
@@ -613,9 +621,36 @@ mod tests {
             f.iter()
                 .all(|b| b.timestamp != 2_002 && b.timestamp != 1_000)
         );
-        // Link-down keeps the confirmation count; the incident is detached.
+        // Link-down detaches the incidents; they stay offered.
         s.forget_slot(0);
         assert_eq!(s.forwardable(2_100, 1_200, None, 64).len(), 9);
+    }
+
+    #[test]
+    fn spam_confirmed_over_two_links_does_not_go_before_a_genuine_sos() {
+        // Sybil: the attacker's spam arrives on its own links 2 and 3 (each
+        // incident on both, so "confirmed by two links"); the genuine SOS
+        // arrived once, on link 5 (after the attacker's links in group
+        // order), and is older than all of the spam.
+        let mut s = SosStore::new(64, 1_000_000, 25);
+        s.offer(t(0), key(1), beacon(0, 1_000, 1), Some(5));
+        for n in 0..16u8 {
+            let k = key(100 + n);
+            s.offer(t(1), k, beacon(0, 1_500 + u32::from(n), n), Some(2));
+            s.note_link(&k, 3);
+        }
+        for n in 0..16u8 {
+            let k = key(200 + n);
+            s.offer(t(1), k, beacon(0, 1_500 + u32::from(n), n), Some(3));
+            s.note_link(&k, 2);
+        }
+        // The genuine SOS goes out in the first turn (one entry per link),
+        // after at most one entry from each attacker link.
+        let f = s.forwardable(2_000, 1_200, None, 16);
+        assert_eq!(f.len(), 16);
+        assert_eq!(f.iter().position(|b| b.timestamp == 1_000), Some(2));
+        let f = s.forwardable(2_000, 1_200, None, 3);
+        assert!(f.iter().any(|b| b.timestamp == 1_000));
     }
 
     #[test]
