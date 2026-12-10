@@ -20,7 +20,7 @@ Values marked *(tunable)* are starting points to be adjusted from simulator resu
 | Q6 | `message_id` 8 bytes (as recommended). | 3 |
 | Q7 | Counter-based suppression with jitter. | 5.1 |
 | Q8 | In the `unauthenticated` build, `SOS_CANCEL` is shown but does not stop relaying or storing the SOS. | 5.5 |
-| Q9 | STATUS free text up to 120 bytes. UTF-8, control and bidi characters rejected at decode. UI must not auto-link URLs. | 3, `docs/INTEGRATION.md` |
+| Q9 | STATUS free text up to 120 bytes. UTF-8. Rejected at decode (and by `Text::new`): `Cc` control characters, U+2028, U+2029, and every `Cf` format character (Unicode 16.0, plus the whole tag block), bidi controls included; U+200D ZERO WIDTH JOINER is the only `Cf` character allowed. UI must not auto-link URLs. | 3, `docs/INTEGRATION.md` |
 | Q10 | Drop unknown types; flags split into critical and ignorable. | 3 |
 | Q11 | Fuzz build on every push; 60 s smoke run per target on `main`. | 7 |
 | Q12 | `std` core. | 1 |
@@ -44,7 +44,7 @@ core/
   src/
     lib.rs                  #![forbid(unsafe_code)], re-exports, build_info()
     limits.rs               protocol constants from the spec (not configurable)
-    error.rs                DecodeError, EncodeError, FragError
+    error.rs                DecodeError, EncodeError, FragError, ReassemblyError
     ids.rs                  MessageId, KeyId, PublicKey
     time.rs                 Instant (monotonic ms), UnixSeconds, Now
     wire/
@@ -58,18 +58,26 @@ core/
       reassembler.rs        per-link, in-order, bounded, timed
     --- step 2 ---
     config.rs               Config with defaults
-    rng.rs                  RandomSource trait
-    auth.rs                 Verifier, Signer traits; AcceptAll (unauthenticated);
-                            InsecureTestVerifier (cfg(any(test, feature = "sim")))
+    rng.rs                  RandomSource trait; SplitMix64 (non-cryptographic, sim and tests)
+    auth.rs                 Verifier, Signer traits; AcceptAll, NullSigner (unauthenticated);
+                            InsecureTestVerifier, InsecureTestSigner (cfg(any(test, feature = "sim")))
+    events.rs               EventQueue: bounded pending AppEvents, drop order, DroppedEvents
     dedup.rs                partitioned, bounded, expiring duplicate cache
     ratelimit.rs            TokenBucket, KeyedLimiter (bounded LRU map of buckets)
-    peers.rs                PeerTable: link state, buckets, reassembler, counters
-    queue.rs                per-link priority outbound queues, shared frame storage
+    peers.rs                PeerTable: link state, buckets, reassembler, counters; LinkRole;
+                            MAX_LINKS_PER_KEY
+    queue.rs                per-link outbound queue: 4 priority classes, flows, DRR,
+                            shared frame storage (5.6)
     sos.rs                  SosStore: latest SOS per incident, supersede, store-and-forward
-    relay.rs                receive pipeline and relay decision
-    node.rs                 Node: the public sans-I/O API, timers
+    relay.rs                relay policy helpers: max TTL, priority, dedup partition,
+                            signed-region digest, freshness check
+    node.rs                 Node: the public sans-I/O API, receive pipeline, relay
+                            scheduler, transmit pacing, own messages, timers
     --- step 3 ---
     sim/                    (feature sim) simulator, see section 6
+      mod.rs                Sim, link model, scripted events, trace hash
+      topology.rs           in-range graphs: line, ring, grid, complete, random_degree
+      adversary.rs          Adversary trait and endpoints (Spammer, Relayer, Forger, Garbage)
   tests/                    integration tests (sim scenarios require feature sim)
   fuzz/                     cargo-fuzz crate, see section 7
 spec/test-vectors/          JSON vectors, checked by core/tests/vectors.rs
@@ -142,7 +150,10 @@ Against, and how they are handled:
 pub trait RandomSource { fn fill(&mut self, dest: &mut [u8]); }
 
 pub enum Verdict { Valid, Invalid }
-pub trait Verifier { fn verify(&self, frame: &Frame, signed_region: &[u8]) -> Verdict; }
+pub trait Verifier {
+    fn verify(&self, frame: &Frame, signed_region: &[u8]) -> Verdict;
+    fn authenticates(&self) -> bool { true } // false: InsecureBuild event, SOS_CANCEL not honored (Q8)
+}
 
 pub trait Signer {
     fn public_key(&self) -> PublicKey;          // KeyId derived by core
@@ -152,9 +163,10 @@ pub trait Signer {
 }
 
 impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
-    pub fn new(config: Config, now: Now, rng: R, verifier: V, signer: S) -> Self;
+    pub fn new(config: Config, now: Now, rng: R, verifier: V, signer: S) -> Result<Self, NodeError>;
+        // NodeError::Config if Config::validate fails, NodeError::Sign if the initial rotation fails
 
-    pub fn link_up(&mut self, now: Now, link: LinkId, max_write_len: u16) -> Result<(), LinkRejected>;
+    pub fn link_up(&mut self, now: Now, link: LinkId, max_write_len: u16, role: LinkRole) -> Result<(), LinkRejected>;
     pub fn link_down(&mut self, now: Now, link: LinkId);
     pub fn handle_pdu(&mut self, now: Now, link: LinkId, pdu: &[u8]);
     pub fn handle_timeout(&mut self, now: Now);
@@ -165,9 +177,13 @@ impl<R: RandomSource, V: Verifier, S: Signer> Node<R, V, S> {
     pub fn poll_timeout(&self) -> Option<Instant>;     // monotonic deadline
 
     pub fn send_sos(&mut self, now: Now, sos: SosRequest) -> Result<IncidentId, SendError>;
+    pub fn update_sos(&mut self, sos: SosRequest) -> Result<(), SendError>; // contents of later beacons
     pub fn cancel_sos(&mut self, now: Now, reason: CancelReason) -> Result<(), SendError>;
     pub fn send_status(&mut self, now: Now, status: StatusRequest) -> Result<MessageId, SendError>;
     pub fn send_responder_ack(&mut self, now: Now, to: SosRef) -> Result<MessageId, SendError>;
+
+    // Read-only accessors (stats, sizes, occupancy, stored SOS, peer key and stats) are omitted here;
+    // see `core/src/node.rs`.
 }
 ```
 
@@ -203,7 +219,7 @@ Full tables in `spec/WIRE_FORMAT.md`. Summary:
 Changes from the draft, by decision:
 - **Q3:** `KEY_INCLUDED` is mandatory for `SOS`, `SOS_CANCEL`, and `ACK` with kind `RESPONDER`; optional otherwise. When the key is present, the decoder checks `sender_key_id == SHA-256(public_key)[0..8]`. This is a structural check, not signature verification.
 - **Q4:** `SOS` payload gains `incident_id` (8 bytes): the `message_id` of the first beacon of the incident. `SOS_CANCEL` references `incident_id` instead of `sos_seq`. `ACK.ref_message_id` holds the `incident_id` when acknowledging an SOS.
-- **Q9:** STATUS text rejects all `Cc` characters (C0, DEL, C1), U+2028, U+2029, and bidi controls U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069.
+- **Q9:** STATUS text rejects all `Cc` characters (C0, DEL, C1), U+2028, U+2029, and every format character (general category `Cf` as of Unicode 16.0, plus the whole tag block U+E0000 to U+E007F), except U+200D ZERO WIDTH JOINER, which emoji sequences need. The ranges are hard-coded (`FORMAT_CHAR_RANGES`, `is_forbidden_char` in `core/src/wire/payload.rs`) so the result does not depend on a library's Unicode version. This includes the bidi controls U+061C, U+200E, U+200F, U+202A to U+202E, and U+2066 to U+2069.
 - Lenient enum fields keep their raw byte so that decoding and re-encoding are byte-identical (relays must not change signed bytes).
 - The decoder does not clamp `ttl`. Clamping is a relay decision (5.1); the codec stays canonical.
 
@@ -218,7 +234,9 @@ Changes from the draft, by decision:
 | `ACK` `RESPONDER` | A person acknowledges an SOS | 1 | 8 / 12 | required | 6 per min | critical |
 | `ACK` `HEARD` | Automatic "your SOS reached me" | link | 0 / 0 | optional | 1 per incident per link | none |
 | `STATUS` | Code, optional location, optional text <= 120 B | 2 | 4 / 6 | optional | 6 per min, burst 3 | normal |
-| `HELLO` | Link setup | link | 0 / 0 | optional | 1 per 10 s per link | none |
+| `HELLO` | Link setup | link | 0 / 0 | optional | 1 per 10 s per link for the same key; a key change: `hello_rekey`, 1 per 30 s burst 2 per link | none |
+
+`HELLO` limits are per link, not per key. A HELLO with the link's current key closer than `hello_min_interval_ms` (10 s) to the previous one is dropped. A HELLO announcing a key different from the link's current key (after rotation) is exempt from that spacing and is limited instead by the per-link `hello_rekey` bucket (1 per 30 s, burst 2; over it: dropped, counted in `hello_rekey_limited`). Every HELLO is also charged to the link's normal frame budget (5.1 step 4). Code: `Node::handle_link_local`, `core/src/config.rs`.
 
 Per-key origination limits do nothing against an attacker who uses a new key per frame. The real limits against that attacker are the per-link budgets and global budgets in section 5.
 
@@ -265,21 +283,21 @@ Pairing rules:
 
 1. **Peer lookup.** Unknown `LinkId`: drop.
 2. **Per-link byte budget** on every PDU: 4 KB/s, burst 8 KB *(tunable)*.
-3. **Reassembly, then structural decode** (`wire/`, `frag/`). Failure: drop, `peer.malformed += 1`. More than 8 malformed in 60 s: `Action::Disconnect(link)`.
-4. **Per-link frame budget** by class: critical 4 frames/s burst 16, normal 8 frames/s burst 16 *(tunable)*.
+3. **Reassembly** (`frag/`). Failure: drop, `peer.malformed += 1`. More than 8 malformed in 60 s: `Action::Disconnect(link)`. Fragments skipped after a byte-budget drop are not malformed (`spec/WIRE_FORMAT.md`, "Per-link receive budget").
+4. **Per-link frame budget, then structural decode.** The frame budget is charged on the reassembled bytes, before decoding: the class comes from the raw `type` byte (`TYPE_OFFSET` 2; `tx_class` in `core/src/queue.rs`). Critical (`SOS`, `SOS_CANCEL`, `ACK`): 4 frames/s burst 16; normal (`STATUS`, `HELLO`, and unknown or missing types): 8 frames/s burst 16. These are the v1 minimums; `Config::validate` rejects lower receive budgets. Over budget: drop, counted in `frames_limited` and `rate_limited`, not malformed. A frame that then fails to decode (`wire/`) has already used its token and counts as malformed (step 3 rule). Link-local frames (`HELLO`, `ACK` `HEARD`) leave the pipeline after decoding and are handled separately (verify, freshness, HELLO spacing; 5.7).
 5. **TTL policy.** Clamp `ttl` to `max_ttl(type)` on the local copy (the received bytes are not trusted for this).
 6. **Dedup lookup (read-only).** Key = `(sender_key_id, message_id)`. If present:
-   - Same signed-region digest: record the source link in the entry's link bitmask, `dup_count += 1`. If the copy's TTL is higher than the TTL we relayed with and the entry has not been upgraded, schedule **one** re-relay with the higher TTL and mark it upgraded.
-   - Different digest: drop and count. The entry is unchanged.
+   - Same signed-region digest: record the source link in the entry's link bitmask. `dup_count` (`Entry::dup_sources` in `core/src/dedup.rs`) grows by one only for a new source: a link not yet in the bitmask that also does not announce the same HELLO key as a link already in it (`Node::is_new_source`). So each link counts once, the two links of one peer connected in both GATT roles count once together, and the link of the first copy never counts. The HELLO key is unauthenticated before Phase 2; a link that lies about it can only make its own copies count less. If the copy's TTL is higher than the best TTL seen: while the first relay is still pending, that relay is rebuilt with the higher TTL; otherwise **one** re-relay with the higher TTL is scheduled if the entry has not been upgraded and has fewer than 2 relays, and the entry is marked upgraded.
+   - Different digest: drop and count (`id_conflicts`). The entry is unchanged.
    - Stop.
 7. **Verify** with the injected `Verifier`. `Invalid`: drop, `peer.invalid_sig += 1`. Nothing is cached.
-8. **Freshness** (5.3). Outside the hard window: drop. Nothing is cached.
-9. **Origination rate limit** per `sender_key_id` (bounded LRU, 256 keys). Over limit: drop.
-10. **Admission quota per source link** (5.4). Over quota: drop.
-11. **Insert into dedup** (only here). Deliver `AppEvent`. Update `SosStore`.
-12. **Relay decision.** If relayable and `ttl > 0`: build the copy with `ttl - 1`, wait jitter (SOS 10-100 ms, others 50-500 ms *(tunable)*). Cancel if `dup_count >= k(type)` by then (STATUS 3, ACK 4, SOS 6 *(tunable)*). Otherwise enqueue to every link not in the entry's bitmask.
+8. **Freshness** (5.3). Inside the hard window: continue. An `SOS` or `SOS_CANCEL` older than `W_past` but within the display window (`sos_display_window_s`, 60 min by default, never below `W_past`) continues as a **late** frame (Q16, 5.3): steps 9-11 apply, then it leaves the pipeline before step 12. Anything else outside the window (too old, too new, or a late frame of another type): drop, counted in `stale`. Nothing is cached.
+9. **ACK of an ACK** (the referenced entry in dedup is an `ACK`): drop. **Origination rate limit** per `sender_key_id` and class (bounded LRU, 256 keys). Over limit: drop.
+10. **Admission quota per source link** (5.4), applied inside the dedup insert of step 11. It never refuses a frame: a source link at its share of the partition gives up its own oldest entry, then a full partition evicts its oldest entry overall.
+11. **Insert into dedup** (only here; late frames too, so a repeat within `DEDUP_TTL` is a duplicate). A late frame then goes to the late path (5.3, Q16: a late `SOS` is shown with `late: true` unless the store already holds the same or a newer beacon or a cancel; a late `SOS_CANCEL` is applied and reported) and stops: never stored, relayed, or answered with HEARD. Otherwise deliver `AppEvent` and update `SosStore`.
+12. **Relay decision.** If relayable and `ttl > 0`: build the copy with `ttl - 1`, wait jitter (SOS 10-100 ms, others 50-500 ms *(tunable)*). Cancel if `dup_count >= k(type)` by then (`suppress_status` 3, `suppress_ack` 4, `suppress_sos` 3 for SOS, SOS_CANCEL, and link-control frames *(tunable)*; `core/src/config.rs`). History: `suppress_sos` was 6 until the S20 sweep showed k = 2-4 behaving almost the same and 6 unreachable for most nodes; the maintainer set it to 3 (`docs/PARAMETERS.md`, commit 6037df5). Otherwise enqueue to every link not in the entry's bitmask.
 
-**Relay count bound:** per frame, a node relays at most twice: the first relay and one TTL upgrade. A third copy with an even higher TTL is counted as a duplicate only. Store-and-forward sends to a *new* link are not counted as relays of the same transmission; they are bounded separately (5.5).
+**Relay count bound:** per frame, a node relays at most twice: the first relay and one TTL upgrade. A third copy with an even higher TTL is counted as a duplicate only. Store-and-forward sends to a *new* link are not counted toward this bound. They are bounded separately: only on the first HELLO of a link, at most `sos_forward_per_link` (16) stored beacons per new link (5.5), at most the flow share (16) waiting in the relay scheduler's `Other` flow, and each one takes a token from the global relay budget, shared with relays (5.6).
 
 Only verified, fresh, admitted frames enter the dedup cache, so an attacker cannot pre-insert an id to suppress a real frame. Duplicates count toward suppression only if the signed region is byte-identical, so junk copies cannot cancel a relay.
 
@@ -297,7 +315,12 @@ Hard rule: accept only if `unix_now - W_past <= timestamp <= unix_now + W_future
 
 **Constraint: `W_past + W_future < DEDUP_TTL`.** Argument: suppose a frame with timestamp `ts` is accepted at local time `t1`, so `ts <= wall(t1) + W_future`. Its dedup entry lives until `t1 + DEDUP_TTL`. A replay at `t2 >= t1 + DEDUP_TTL` is no longer caught by dedup, but `wall(t2) - W_past >= wall(t1) + DEDUP_TTL - W_past > wall(t1) + W_future >= ts`, so the freshness check rejects it. This holds if the receiver's wall clock advances with its monotonic clock and the entry was not evicted early.
 
-Defaults: `DEDUP_TTL = 30 min`, `W_past = 20 min`, `W_future = 5 min` (sum 25 min, 5 min margin). Enforced by a compile-time assertion.
+The argument shows that a replay is not accepted *for relay*. It does not cover the late path (Q16 below): a replay that is too old for relay can still be inside the display window (`SOS` and `SOS_CANCEL` up to 60 min old). It is then accepted as late: inserted into dedup again, never relayed or stored, so it reaches one hop. Consequences, from reading `Node::handle_frame` and `Node::deliver_late` (no test exercises a replay after dedup expiry of a late-shown frame):
+- A fresh `SOS` stored at `t1` normally is still in the SOS store when its replay arrives (store lifetime 60 min from storage), so `SosStore::peek` reports it as already held and the replay is not shown. If the beacon was never stored (store quota, 5.4), was evicted, or was dated ahead of the receiver's clock so that its store entry expires before the display window closes, the replay is shown once more as late.
+- An `SOS` first seen late is never stored. Shown at age `a`, its replay after the dedup entry expired arrives at age `>= a + DEDUP_TTL` and is shown again as late if that is still within the display window: with the defaults, when it was first shown at 20-30 min of age. Each display re-inserts the dedup entry for 30 min and the late range spans 40 min (20 to 60 min of age), so one node shows one late frame at most twice, provided the dedup entry is not evicted early (5.2); with early eviction a replay can be shown again sooner and more often, at one hop each time.
+- A replayed late `SOS_CANCEL` is applied and reported again; this restarts the lifetime of the stored cancel.
+
+Defaults: `DEDUP_TTL = 30 min`, `W_past = 20 min`, `W_future = 5 min` (sum 25 min, 5 min margin). The constraint is checked at run time, not at compile time: `Config::validate` returns `ConfigError::FreshnessWindowNotBelowDedupTtl` when `(freshness_past_s + freshness_future_s) * 1000 >= dedup_ttl_ms` (`core/src/config.rs`), and `Node::new` calls `validate` and fails with `NodeError::Config` (`core/src/node.rs`). `Node` has no setter for its configuration, so a running node keeps a configuration that passed the check. Nothing stops other code from building a `Config` that breaks the constraint; it only cannot start a `Node` with it. The check covers this inequality only; it does not make the argument above hold when its own conditions (wall clock advancing with the monotonic clock, no early eviction) fail.
 
 Why this split: `W_past` must cover multi-hop delay plus store-and-forward delay plus clock skew; `W_future` covers only skew. A sender whose clock is more than 5 min fast relative to a receiver will be dropped by that receiver; this is accepted as R14.
 
@@ -324,15 +347,22 @@ With several attacker devices, each on its own link, the quota multiplies. The s
 
 ### 5.6 Outbound queues and global budget
 
-- One priority queue per link, 3 classes. Frames stored once (`Arc<[u8]>`).
-- Per-link cap 64 frames, global cap 512 *(tunable)*. When full, drop the oldest lowest-priority frame. Critical frames are never dropped to make room for normal ones.
-- **Global relay budget: at most 20 relayed frames/s per node** *(tunable)*, own SOS exempt. This, not signatures, is the main defense against flooding.
+Code: `core/src/queue.rs` (`LinkQueue`), `core/src/node.rs` (`enqueue`, `push_ready`, `drain_relays`, `send_ready`, `poll_transmit`).
+
+- **Classes.** One queue per link with 4 strict priority classes, sent in this order: `Control` (`HELLO`, `ACK` `HEARD`), `Critical` (`SOS`, `SOS_CANCEL`), `Ack` (`ACK` `RESPONDER`), `Normal` (`STATUS`). Frames are stored once (`Arc<[u8]>`) and shared by every link queue they are on.
+- **Flows.** Inside a class, frames are grouped by flow: `Own` (this node's frames), `Other` (store-and-forward copies, and relays whose ingress link went down), and one flow per ingress peer slot.
+- **DRR.** Inside a class, `Own` frames go first; the other flows are served by deficit round robin with a quantum of 160 bytes (about one SOS frame; a frame up to `MAX_FRAME_LEN` takes at most two visits). DRR is work-conserving: an idle flow takes nothing, a single busy flow gets the whole link, and several busy flows get equal shares of the bytes, so one spamming neighbor cannot take a link away from frames that arrived elsewhere (`docs/SIMULATOR.md`, finding 1b).
+- **Flow share.** One flow other than `Own` may hold at most `link_quota_percent` (25 %) of `link_queue_capacity` frames in one link queue: 16 of 64. At its share, the flow's oldest frame of its least important class present is dropped if that class is not more important than the new frame; otherwise the new frame is dropped.
+- **Caps.** Per-link cap 64 frames, global cap 512 over all links *(tunable)*. At a cap, the victim is the oldest frame of the longest flow in the least important class present (per link; for the global cap, over all links, the least important class first, then the longest flow, ties to the lower `LinkId`). It is dropped only if its class is not more important than the new frame; otherwise the new frame is dropped. A frame is never dropped to make room for a less important one. All of these drops count in `queue_dropped`.
+- **Relay scheduler.** A relay whose jitter timer fired (5.1 step 12) is not enqueued directly. It waits in the relay scheduler, one queue per flow, each limited to the same flow share (16). A full share drops that flow's oldest relay of its least important class present, or the new relay if it is less important (`relay_share_dropped`). While the relay budget has a token, the scheduler releases relays: the most important class waiting first, and inside it round robin over flows, one relay per turn. On release, suppression and the 2-relay bound are checked again, one budget token is taken, and the frame is enqueued on every link not in the entry's link bitmask.
+- **Global relay budget: at most 20 relayed frames/s per node, burst 20** *(tunable, `relay_budget`)*. One token per relayed frame, however many links it is enqueued on, and one token per store-and-forward copy (5.5, flow `Other`). This node's own frames (all types, including its own beacon sent to a new link) do not use the relay budget. This, not signatures, is the main defense against flooding.
+- **Transmit pacing.** `poll_transmit` sends a peer no faster than its v1 receive budget: `link_tx_critical_frames` 4 frames/s burst 12 for `SOS`, `SOS_CANCEL`, `ACK`, and `link_tx_normal_frames` 8 frames/s burst 12 for the rest, by the frame's `type` byte. The burst is below the receiver's 16 to absorb delivery jitter; `Config::validate` rejects pacing faster than the configured receive budget. A class whose next frame has no pacing token is passed over until a token is available; in `Control` every frame is tried. When frames wait only for pacing, `poll_transmit` returns `None` and the node later emits `Action::LinkReady`. A relayed frame whose peer already sent it to this node (its slot is in the entry's link bitmask) is dropped unsent (`tx_skipped`).
 
 ### 5.7 Peer table
 
 - Capacity 16 links *(tunable)*. `link_up` beyond capacity returns `LinkRejected`.
 - Per link: `LinkId`, slot index, `max_write_len`, state, claimed `sender_key_id`, buckets, one reassembler, counters, last_rx.
-- Duplicate links to the same peer (both roles connected) are detected after HELLO; the side with the lower `sender_key_id` keeps the link where it is central.
+- Duplicate links to the same peer (both GATT roles connected) are recognized by the HELLO key, and both are kept. Automatic closing of duplicates is off until Phase 2: the key comes from a HELLO that is not bound to the link, so a replayed HELLO could make this node close a genuine link (`docs/THREAT_MODEL.md`, HELLO replay). At most `MAX_LINKS_PER_KEY` (2) links that are not being closed may announce one key. A HELLO that would make a third link announce that key is refused: the node counts `duplicate_key_rejected` and requests a disconnect of that third link. Existing links are never closed for this. Code: `Node::key_links_full`, `core/src/peers.rs`.
 - "Per peer" means per link until there is stable identity; reconnecting resets per-link buckets (R13).
 
 ---
@@ -352,13 +382,20 @@ Lives in `core/src/sim/` behind feature `sim`. **The implemented model, its assu
 - Wall clock per node: simulation time + configurable offset (for skew tests).
 - `InsecureTestVerifier`: a 64-byte tag derived from `(fixed secret, signed region)` via SHA-256. Honest sim nodes can produce it; adversary behaviors are not given the secret except where a scenario says so (the "attacker with own valid key" case uses honest signing on purpose).
 
+**TODO (docs sync):** the Model bullets, Metrics, and the Scenarios table below are the original plan and have not been checked line by line against `core/src/sim/` and `core/tests/sim.rs`. Use `docs/SIMULATOR.md` for the implemented model and scenario list.
+
 ### Topologies
 
-`line(n, spacing)` (15 m: neighbors only), `grid(w, h, spacing)` (15 m: 4-neighborhood), `random(n, w, h)`, `ring(n)`, `clusters`.
+As implemented (`core/src/sim/topology.rs`): explicit in-range edge lists, no positions. `line(n)`, `ring(n)`, `grid(w, h)` (4-neighborhood), `complete(n)`, `random_degree(n, degree, rng)` (connected, average degree about `degree`); `shift` offsets node indices so graphs can be combined (for example two clusters joined later by `Script::InRange`).
 
 ### Adversaries
 
-`Flooder`, `KeyChurnSpammer` (valid signature, new key per frame), `Forger` (invalid signatures), `Replayer`, `TtlInflater`, `TtlLowerer`, `TtlRaisingReplayer` (re-sends a seen frame with higher TTL), `IdSquatter`, `Garbage`, `Reconnector`.
+As implemented (`core/src/sim/adversary.rs`): endpoints with links but no `Node`, unpaced and without budgets of their own.
+- `Spammer`: validly signed `SOS` or `STATUS` frames, a new key per frame (`churn`, the planned KeyChurnSpammer) or one fixed key (flooder).
+- `Relayer` with `TtlMode`: `Keep` (replayer, immediate or at scheduled times), `Set(n)` (TTL inflater or lowerer), `Raise` (TTL-raising replayer).
+- `Forger`: `SOS` frames with invalid signatures, and id squatting (a different frame reusing a seen `(sender_key_id, message_id)`).
+- `Garbage`: random bytes as PDUs.
+- The planned Reconnector is a scenario script (S16: links dropped and re-established), not an adversary type.
 
 ### Metrics
 
@@ -412,6 +449,7 @@ The simulator verifies logic, not radio performance (R10).
 | `link_pdu_decode` | 1 | raw bytes | no panic; header round-trip |
 | `reassembly` | 1 | MTU + sequence of `(time delta, pdu)` | no panic; buffer `<= 315`; complete frames equal the sent bytes when input is a valid fragmentation |
 | `node_inputs` | 2 | sequence of link events, PDUs, time steps, app commands | no panic; all caps hold |
+| `reassembly_budget` | `phase1-fair` | MTU, sequence of `(frame, frag_id, time advance)`, per-PDU drop flags | fragments the frames and passes each PDU to `push` or `drop_for_budget`; `push` never fails on well-formed fragments; a frame with no dropped PDU reassembles to exactly its bytes; a frame with a dropped PDU never completes; buffer `<= MAX_FRAME_LEN`; `budget_skipped` equals the number of `Push::Skipped` results |
 | `sos_store` | `phase1-fair` | store size and share, sequence of offers, cancels, duplicate notes, link-downs, time steps, store-and-forward selections | no panic; share and capacity hold; held incidents and their state match a shadow model; `forwardable` returns exactly the model's order (arrival links take turns; within a link, delivered over two or more links first, then newest) |
 
 CI: `cargo +nightly fuzz build` on every push; 60 s run per target on `main`.

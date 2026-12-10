@@ -893,6 +893,58 @@ fn late_sos_is_shown_once_and_never_relayed_or_stored() {
     assert!(sos_events(&net.take_events(1)).is_empty());
 }
 
+/// Characterization test: it pins the current behavior and is not a bug
+/// fix. A late SOS is remembered only by its dedup entry (it is never
+/// stored), so after the entry expires (`dedup_ttl_ms`, 30 min) a replay of
+/// the same frame that is still within the display window (60 min) is
+/// shown as late once more. It is still neither relayed nor stored.
+/// `docs/PHASE1_DESIGN.md` section 5.3 and `docs/INTEGRATION.md` describe
+/// this; the app deduplicates notifications by `(sender, incident_id)`.
+#[test]
+fn characterization_not_a_bug_fix_late_sos_is_shown_again_after_dedup_expiry() {
+    let mut net = Net::line(3, make(48));
+    net.run_for(1_000);
+    let victim = InsecureTestSigner::new(&mut SplitMix64::new(49));
+    // First shown at 22 min of age: inside the 20-30 min range in which a
+    // replay after dedup expiry is still at most 60 min old.
+    let ts = net.now().unix.0 - 22 * 60;
+    let f = signed(&victim, ts, 1, sos_payload(1, 0));
+    inject(&mut net, 1, 0, &f, 1);
+    let late = late_events(&net.take_events(1));
+    assert_eq!(late.len(), 1);
+    assert_eq!(net.nodes[1].stats().late_shown, 1);
+
+    // Past the dedup lifetime of the first entry; the frame is now ~53 min old.
+    net.run_for(31 * 60_000);
+    net.take_events(0);
+    net.take_events(1);
+    net.take_events(2);
+
+    net.record = true;
+    inject(&mut net, 1, 0, &f, 2);
+    let late = late_events(&net.take_events(1));
+    assert_eq!(late.len(), 1, "shown again as late (current behavior)");
+    assert!(late[0].1 >= 53 * 60 && late[0].1 <= 60 * 60);
+    assert_eq!(net.nodes[1].stats().late_shown, 2);
+
+    // Not stored.
+    assert!(net.nodes[1].stored_sos(net.now()).is_empty());
+    assert!(!net.nodes[1].has_stored_sos(kid(&victim), MessageId([1; 8])));
+
+    // Not relayed: node 1 transmits no SOS frame, and its neighbors see none.
+    net.run_for(5_000);
+    assert!(
+        !net.trace
+            .iter()
+            .filter(|(from, _, _)| *from == 1)
+            .filter_map(|(_, _, p)| frame_of(p))
+            .any(|fr| fr.msg_type() == MessageType::Sos),
+        "late SOS was transmitted"
+    );
+    assert!(sos_events(&net.take_events(0)).is_empty());
+    assert!(sos_events(&net.take_events(2)).is_empty());
+}
+
 #[test]
 fn display_window_can_be_lowered() {
     let make_w = |i: usize, now: Now| {
