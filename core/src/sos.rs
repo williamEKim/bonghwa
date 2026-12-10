@@ -101,7 +101,8 @@ pub enum Offer {
     Superseded,
     /// Not stored: the incident was cancelled.
     Cancelled,
-    /// Not stored: the source link's quota or the capacity is exhausted.
+    /// Not stored: the store is full and the source link already holds at
+    /// least as many entries as the heaviest link.
     Rejected,
 }
 
@@ -110,9 +111,12 @@ pub enum Offer {
 pub struct SosStoreStats {
     /// Entries removed at the end of their lifetime.
     pub expired: u64,
-    /// Entries evicted to make room.
+    /// Entries of the heaviest link evicted because the store was full.
     pub evicted: u64,
-    /// Offers refused by quota or capacity.
+    /// Entries evicted because their source link was at its share and sent
+    /// a new incident (each one an incident this node stops forwarding).
+    pub quota_evicted: u64,
+    /// Offers refused because the store was full.
     pub rejected: u64,
 }
 
@@ -161,15 +165,34 @@ impl SosStore {
     /// Makes room for a new entry from `slot`. Returns false if the entry
     /// must be rejected.
     ///
-    /// Policy: a link may hold at most its quota. When the store is full,
-    /// the oldest entry of the largest group is evicted, but only if the new
-    /// entry's group is smaller than that group. A flooding link therefore
-    /// only displaces its own entries or those of other heavy contributors.
+    /// Policy: a link may hold at most its quota. A link at its quota gives
+    /// up one of its own entries for the new incident: the one confirmed by
+    /// the fewest links, then the oldest (`docs/THREAT_MODEL.md`,
+    /// store-and-forward crowding). A new incident is therefore never
+    /// refused for quota, so spam that shares the genuine beacon's arrival
+    /// link cannot lock it out; it can still push it out. When the store is
+    /// full, the oldest entry of the largest group is evicted, but only if
+    /// the new entry's group is smaller than that group. A flooding link
+    /// therefore only displaces its own entries or those of other heavy
+    /// contributors.
     fn make_room(&mut self, slot: Option<u8>) -> bool {
         let counts = self.group_counts();
         let mine = counts.get(group(slot)).copied().unwrap_or(0);
         if slot.is_some() && mine >= self.quota() {
-            return false;
+            let victim = self
+                .map
+                .iter()
+                .filter(|(_, s)| s.source_slot == slot)
+                .min_by_key(|(k, s)| (s.link_count, s.stored_at, **k))
+                .map(|(k, _)| *k);
+            return match victim {
+                Some(k) => {
+                    self.map.remove(&k);
+                    self.stats.quota_evicted += 1;
+                    true
+                }
+                None => false,
+            };
         }
         if self.map.len() < self.capacity {
             return true;
@@ -506,16 +529,53 @@ mod tests {
         let mut s = SosStore::new(4, 1_000_000, 50);
         assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), Some(0)), Offer::New);
         assert_eq!(s.offer(t(1), key(2), beacon(0, 1, 1), Some(0)), Offer::New);
-        assert_eq!(
-            s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)),
-            Offer::Rejected
-        );
+        // Slot 0 at its quota: its oldest entry (key 1) makes room.
+        assert_eq!(s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert_eq!(s.peek(&key(1), 0), Peek::Accept);
+        assert_eq!(s.stats().quota_evicted, 1);
         assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(1)), Offer::New);
         assert_eq!(s.offer(t(4), key(5), beacon(0, 1, 1), Some(1)), Offer::New);
-        // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest of slot 0.
+        // Full. Slot 2 has 0 entries; heaviest groups have 2: evict oldest
+        // of slot 0 (key 2).
         assert_eq!(s.offer(t(5), key(6), beacon(0, 1, 1), Some(2)), Offer::New);
-        assert_eq!(s.peek(&key(1), 0), Peek::Accept); // key 1 evicted
+        assert_eq!(s.peek(&key(2), 0), Peek::Accept);
         assert_eq!(s.stats().evicted, 1);
+        // Detached entries fill the store; a link no lighter than the
+        // heaviest group is refused.
+        let mut s = SosStore::new(2, 1_000_000, 50);
+        assert_eq!(s.offer(t(0), key(1), beacon(0, 1, 1), None), Offer::New);
+        assert_eq!(s.offer(t(0), key(2), beacon(0, 1, 1), None), Offer::New);
+        assert_eq!(s.offer(t(1), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
+        s.forget_slot(0);
+        assert_eq!(
+            s.offer(t(2), key(4), beacon(0, 1, 1), None),
+            Offer::Rejected
+        );
+        assert_eq!(s.stats().rejected, 1);
+    }
+
+    #[test]
+    fn quota_eviction_prefers_unconfirmed_then_oldest() {
+        // capacity 8, quota 25 % = 2 per link
+        let mut s = SosStore::new(8, 1_000_000, 25);
+        s.offer(t(0), key(1), beacon(0, 1, 1), Some(0));
+        s.offer(t(1), key(2), beacon(0, 1, 1), Some(0));
+        // Key 1 (older) was also heard on link 5: key 2 goes first.
+        s.note_link(&key(1), 5);
+        assert_eq!(s.offer(t(2), key(3), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert!(s.has_active(&key(1)));
+        assert!(!s.has_active(&key(2)));
+        // Both remaining entries of slot 0 are unconfirmed except key 1:
+        // the oldest unconfirmed (key 3) goes next.
+        assert_eq!(s.offer(t(3), key(4), beacon(0, 1, 1), Some(0)), Offer::New);
+        assert!(s.has_active(&key(1)) && !s.has_active(&key(3)));
+        // A newer beacon of a stored incident uses the same entry.
+        assert_eq!(
+            s.offer(t(4), key(4), beacon(1, 2, 1), Some(0)),
+            Offer::Updated
+        );
+        assert_eq!(s.occupancy_by_slot()[0], 2);
+        assert_eq!(s.stats().quota_evicted, 2);
     }
 
     #[test]
